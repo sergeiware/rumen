@@ -60,7 +60,7 @@ local-llm = []
 # Optional and explicitly opt-in caption enrichment.  The official playlist discovery
 # path has no dependency on this undocumented provider boundary.
 youtube-transcripts = [
-    "youtube-transcript-api==1.2.4",
+    "youtube-transcript-api==1.2.6",
 ]
 
 [project.scripts]
