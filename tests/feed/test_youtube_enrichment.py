@@ -108,7 +108,6 @@ def test_given_absent_transient_or_blocked_captions_when_enriching_then_records_
         (TranscriptTransientError("later"), "retry"),
         (TranscriptBlockedError("blocked"), "blocked"),
     ]:
-        # A distinct source partition gives each loop a fresh lifecycle row.
         item = FeedItem(
             source=f"youtube_playlist:p-{expected}",
             source_id="video-1",
@@ -263,3 +262,63 @@ def test_given_first_party_error_when_wrapped_then_preserves_error(monkeypatch, 
     with pytest.raises(type(error)) as caught:
         list(YouTubeTranscriptApiProvider().list_tracks("video-1"))
     assert caught.value is error
+
+
+@pytest.mark.parametrize(
+    ("error_kind", "expected", "code"),
+    [
+        ("TranscriptsDisabled", TranscriptNotFoundError, "not_found"),
+        ("NoTranscriptFound", TranscriptNotFoundError, "not_found"),
+        ("RequestBlocked", TranscriptBlockedError, "blocked"),
+        ("IpBlocked", TranscriptBlockedError, "blocked"),
+        ("UnrelatedNoTranscriptError", TranscriptTransientError, "provider_transient"),
+        ("UnrelatedRequestBlockedError", TranscriptTransientError, "provider_transient"),
+    ],
+)
+def test_given_provider_exception_hierarchy_when_wrapped_then_matches_exact_types_not_names(
+    monkeypatch, error_kind: str, expected: type[Exception], code: str
+) -> None:
+    import sys
+    import types
+
+    class _TranscriptsDisabled(Exception):
+        pass
+
+    class _NoTranscriptFound(Exception):
+        pass
+
+    class _RequestBlocked(Exception):
+        pass
+
+    class _IpBlocked(Exception):
+        pass
+
+    class UnrelatedNoTranscriptError(RuntimeError):
+        pass
+
+    class UnrelatedRequestBlockedError(RuntimeError):
+        pass
+
+    error_map: dict[str, type[Exception]] = {
+        "TranscriptsDisabled": _TranscriptsDisabled,
+        "NoTranscriptFound": _NoTranscriptFound,
+        "RequestBlocked": _RequestBlocked,
+        "IpBlocked": _IpBlocked,
+        "UnrelatedNoTranscriptError": UnrelatedNoTranscriptError,
+        "UnrelatedRequestBlockedError": UnrelatedRequestBlockedError,
+    }
+
+    class _FakeYouTubeTranscriptApi:
+        def list(self, _video_id: str):
+            raise error_map[error_kind]("boom")
+
+    fake_module = types.ModuleType("youtube_transcript_api")
+    fake_module.YouTubeTranscriptApi = _FakeYouTubeTranscriptApi
+    fake_module.TranscriptsDisabled = _TranscriptsDisabled
+    fake_module.NoTranscriptFound = _NoTranscriptFound
+    fake_module.RequestBlocked = _RequestBlocked
+    fake_module.IpBlocked = _IpBlocked
+    monkeypatch.setitem(sys.modules, "youtube_transcript_api", fake_module)
+
+    with pytest.raises(expected, match=f"^{code}$"):
+        list(YouTubeTranscriptApiProvider().list_tracks("video-1"))

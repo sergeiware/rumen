@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
+import json
 from collections import defaultdict
 from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.classifier.tier1_embedding import FacetHMCClassifier
-from rumen.models import FeedItem, ItemConcept, TopicEntity
+from rumen.storage import SqlAlchemyCurationStore
 
-# Only a row explicitly tagged as human-reviewed counts as gold truth.  Everything else —
-# T-16 weak-supervision (`bootstrap:*`) AND T-14's legacy-label crosswalk backfill
-# (`method="rule"`, itself a mechanical remap of the original noisy machine-generated Flash
-# label, not a human judgment) — must be excluded, or "evaluated against gold" collapses back
-# into "agrees with its own noisy training signal" (the exact failure this task exists to fix).
+if TYPE_CHECKING:
+    from rumen.storage import CurationStore
+
 HUMAN_GOLD_METHOD_PREFIX = "human:"
+PROVISIONAL_GOLD_METHOD_PREFIX = "gold:"
 
 
 @dataclass(frozen=True)
@@ -25,6 +26,7 @@ class GoldExample:
 
     text: str
     concept_ids: frozenset[int]
+    item_key: tuple[str, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -79,39 +81,59 @@ def evaluate_gold_set(
 
 
 def load_human_gold_examples(session: Session, *, facet: str) -> list[GoldExample]:
-    """Load explicitly human-reviewed ``item_concepts`` rows as gold labels for a facet.
+    return SqlAlchemyCurationStore(session).training_human_gold(facet)
 
-    Deliberately an allow-list (``method`` startswith ``"human:"``), not a negation of
-    ``bootstrap:``: T-14's legacy-label crosswalk backfill writes ``method="rule"`` rows that
-    are a mechanical remap of the original noisy Flash label, not a human judgment, and must
-    not silently count as gold truth.
+
+def load_provisional_gold_examples(
+    session: Session, path: str | Path, *, facet: str
+) -> list[GoldExample]:
+    return provisional_gold_from_store(SqlAlchemyCurationStore(session), path, facet=facet)
+
+
+def provisional_gold_from_store(
+    store: CurationStore, path: str | Path, *, facet: str
+) -> list[GoldExample]:
+    """Load ``gold:`` JSONL rows (``item_table``, ``item_id``, ``facet``, ``concept_id``, ``method``).
+
+    ``item_concepts`` allows one row per item and concept, so a provisional label that agrees with
+    an existing label cannot live there; this file keeps provisional gold out of production labels.
     """
-    labels = session.scalars(
-        select(ItemConcept).where(
-            ItemConcept.facet == facet,
-            ItemConcept.method.startswith(HUMAN_GOLD_METHOD_PREFIX),
-        )
-    ).all()
     grouped: dict[tuple[str, int], set[int]] = defaultdict(set)
-    for label in labels:
-        grouped[(label.item_table, label.item_id)].add(label.concept_id)
-    examples: list[GoldExample] = []
-    for (item_table, item_id), concept_ids in grouped.items():
-        item = _load_item(session, item_table, item_id)
-        if item is not None and (text := _item_text(item)):
-            examples.append(GoldExample(text, frozenset(concept_ids)))
-    return examples
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        if row["facet"] != facet:
+            continue
+        if not str(row["method"]).startswith(PROVISIONAL_GOLD_METHOD_PREFIX):
+            raise ValueError(f"provisional gold row has non-gold method {row['method']!r}")
+        grouped[(row["item_table"], int(row["item_id"]))].add(int(row["concept_id"]))
+    texts = store.training_item_texts(list(grouped))
+    return [
+        GoldExample(texts[key], frozenset(concept_ids), key)
+        for key, concept_ids in grouped.items()
+        if key in texts
+    ]
 
 
-def _load_item(session: Session, item_table: str, item_id: int) -> FeedItem | TopicEntity | None:
-    if item_table == "feed_items":
-        return session.get(FeedItem, item_id)
-    if item_table == "topic_entities":
-        return session.get(TopicEntity, item_id)
-    return None
+def load_gold_examples(
+    session: Session, *, facet: str, provisional_path: str | Path | None = None
+) -> list[GoldExample]:
+    return gold_examples_from_store(
+        SqlAlchemyCurationStore(session), facet=facet, provisional_path=provisional_path
+    )
 
 
-def _item_text(item: FeedItem | TopicEntity) -> str:
-    if isinstance(item, FeedItem):
-        return f"{item.title or ''}\n{item.content or ''}".strip()
-    return item.canonical_title.strip()
+def gold_examples_from_store(
+    store: CurationStore, *, facet: str, provisional_path: str | Path | None = None
+) -> list[GoldExample]:
+    """Human gold rows, plus provisional rows for items no human has labelled (human wins)."""
+    examples = store.training_human_gold(facet)
+    if provisional_path is None:
+        return examples
+    human_keys = {example.item_key for example in examples}
+    return examples + [
+        example
+        for example in provisional_gold_from_store(store, provisional_path, facet=facet)
+        if example.item_key not in human_keys
+    ]

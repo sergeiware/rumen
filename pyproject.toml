@@ -11,9 +11,9 @@ classifiers = [
     "Programming Language :: Python :: 3",
 ]
 dependencies = [
-    "sqlalchemy>=2.0",
+    "sqlalchemy>=2.1.10",
     "alembic>=1.20.1",
-    "psycopg[binary]>=3.1",
+    "psycopg[binary]>=3.3.10",
     "numpy>=2.4.6",
 ]
 
@@ -25,42 +25,44 @@ feeds = [
     "feedparser>=6.0.14,<7",
 ]
 dev = [
+    "rumen[web]",
+    "rumen[sources-api]",
+    "rumen[curation]",
     "pytest>=8.0",
     "pytest-xdist>=3.9.0",
-    "ruff==0.17.3",
+    "ruff==0.17.7",
 ]
-# The real semantic embedding model (all-MiniLM-L6-v2, 384-dim). Heavy (torch) —
-# kept optional so the engine + OSS on-ramp install stay light; the zero-dep
-# HashingEmbeddingProvider is the default until this is installed + configured.
 embeddings = [
     "sentence-transformers>=6.2.0",
 ]
-# Standards-native SKOS/RDF taxonomy authoring, validation, and database materialization
-# (D-24). Kept optional so the base engine + OSS on-ramp remain light; install with
-# `uv sync --extra taxonomy` when authoring or loading a taxonomy.
 taxonomy = [
     "rdflib>=7.6.0",
+    "scikit-learn>=1.4",
     "skosify>=2.3",
 ]
-# Confident-learning quality gate for fitting the optional per-facet hierarchical
-# classifiers (T-17).  Kept opt-in so the base engine and OSS on-ramp remain light;
-# install with `uv sync --extra hmc-fit` when fitting HMC artifacts.
 hmc-fit = [
     "cleanlab>=2.9.0",
 ]
-# Local-LLM path (design D-20). Discoverability marker only — it deliberately pulls NO
-# Python deps: a local LLM (Ollama/MLX) is a *system binary* that Rumen invokes through the
-# config `llm_command` / `llm_commands` subprocess seam (point it at e.g.
-# ["ollama", "run", "llama3.1"]), so there are no Python deps to install.
-# `uv sync --extra local-llm` therefore just documents the supported install target and
-# signals the seam; install the Ollama runtime separately (e.g. `brew install ollama`).
-# Enables the quota-free Tier-2 tier (D-3 ladder) + the optional abstractive digest polish
-# (D-21 step 3) with no hosted-LLM dependency.
 local-llm = []
-# Optional and explicitly opt-in caption enrichment.  The official playlist discovery
-# path has no dependency on this undocumented provider boundary.
+web = [
+    "fastapi>=0.168.0",
+    "jinja2>=3.1.6",
+    "uvicorn>=0.56.0",
+]
+sources-api = [
+    "rumen[web]",
+    "httpx>=0.29.0",
+    "mcp>=2.3.0",
+    "PyJWT[crypto]>=2.10.1",
+]
 youtube-transcripts = [
-    "youtube-transcript-api==1.2.4",
+    "youtube-transcript-api==1.2.6",
+]
+curation = [
+    "beads-curate",
+]
+graze = [
+    "graze",
 ]
 
 [project.scripts]
@@ -70,38 +72,45 @@ rumen = "rumen.cli:main"
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[dependency-groups]
+dev = ["jsonschema>=4.26"]
+
 [tool.hatch.build.targets.wheel]
 packages = ["src/rumen"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"config/evidence_export.json" = "rumen/evidence_export.json"
+
 [tool.uv]
-# greenlet 3.5.4 shipped without Linux wheels or an sdist (transient PyPI packaging gap,
-# checked 2026-07-22: 3.5.3 and earlier all have Linux wheels). greenlet isn't a direct
-# dependency; it is transitively pulled in by the embeddings/taxonomy extras
-# — so uv sync --extra embeddings otherwise fails to resolve on Linux hosts.
 constraint-dependencies = ["greenlet!=3.5.4"]
+
+[tool.uv.workspace]
+members = ["packages/beads-curate", "packages/graze"]
+
+[tool.uv.sources]
+beads-curate = { workspace = true }
+graze = { workspace = true }
 
 [tool.ruff]
 line-length = 100
 target-version = "py311"
 
 [tool.ruff.lint]
-# Keep the former fleet baseline locally so standalone checks do not inherit a
-# contributor's user-level Ruff rule selection.
 select = ["E4", "E7", "E9", "F", "I"]
 extend-select = ["T201"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/rumen/cli.py" = ["T201"]
+"packages/graze/src/graze/cli.py" = ["T201"]
 "scripts/ops/spotify_podcast_sync.py" = ["T201"]
-# pytest.importorskip() guards must precede the imports it protects.
+"scripts/comment_ratchet.py" = ["T201"]
 "tests/taxonomy/*.py" = ["E402"]
-# sys.path.insert(SRC_ROOT) must precede the src-layout import it enables.
 "scripts/generate_schema_reference.py" = ["E402"]
 "scripts/_check_db_reachable.py" = ["E402"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
-pythonpath = ["src", "."]
+testpaths = ["tests", "packages/beads-curate/tests"]
+pythonpath = ["src", ".", "packages/beads-curate/src"]
 markers = [
     "postgres: tests that require a reachable Postgres (RUMEN_TEST_PG_DSN set)",
 ]

@@ -1,0 +1,13 @@
+$ python -m beads_curate sweep --beads-dir $SCRATCH/store --apply
+exit code: 0
+--- stdout
+store PRB: 8 open issues checked
+  wrote PRB-acc: set 0 findings, remove label curation:review
+  wrote PRB-aua: set 2 findings, add label curation:review
+  wrote PRB-29e: set 1 findings
+  wrote PRB-29e.1: set 1 findings
+  wrote PRB-78e: set 2 findings, add label curation:review
+  wrote PRB-l6d: set 2 findings, add label curation:review
+  wrote PRB-fsd: set 2 findings, add label curation:review
+  wrote PRB-h12: set 2 findings, add label curation:review
+--- stderr

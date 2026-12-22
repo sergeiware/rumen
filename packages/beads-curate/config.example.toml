@@ -1,0 +1,22 @@
+[check]
+near_duplicate_threshold = 0.5
+relates_to_threshold = 0.25
+max_candidates = 5
+parent_anchor_terms = 2
+max_inventory_age_seconds = 300
+source_url_keys = ["source_url", "url"]
+
+[sweep]
+find_duplicates_threshold = 0.5
+
+[identity]
+tracking_params = ["gclid", "fbclid", "msclkid", "mc_cid", "mc_eid", "igshid", "ref", "ref_src"]
+tracking_prefixes = ["utm_"]
+
+[sections]
+task = ["Acceptance Criteria"]
+feature = ["Acceptance Criteria"]
+bug = ["Steps to Reproduce", "Acceptance Criteria"]
+
+[privacy]
+deny_terms = []

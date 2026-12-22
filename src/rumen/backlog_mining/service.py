@@ -6,9 +6,8 @@ import hashlib
 import json
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from rumen.backlog_mining.judge import (
@@ -17,7 +16,6 @@ from rumen.backlog_mining.judge import (
     LlmActionabilityJudge,
 )
 from rumen.backlog_mining.notifications import NotificationChannel
-from rumen.backlog_mining.repository import CandidateRepository
 from rumen.backlog_mining.task_store import (
     BeadsTaskStoreReader,
     TaskInventory,
@@ -29,20 +27,19 @@ from rumen.config import (
     TargetTemplate,
     create_category_mapping_result,
     mapping_confidence,
+    verify_backlog_routes,
 )
-from rumen.models import (
-    BacklogCandidate,
-    BacklogCandidateTaskLink,
-    BacklogMappingReview,
-    BacklogMiningRun,
-    BacklogTaskMatch,
-    Digest,
-    DigestEntity,
-    FeedItem,
-    ItemConcept,
-    SkosConcept,
-    TopicEntity,
+from rumen.storage import (
+    MiningCandidate,
+    MiningSource,
+    MiningTopic,
+    SqlAlchemyCurationStore,
+    project_mining_topic,
 )
+
+if TYPE_CHECKING:
+    from rumen.models import TopicEntity
+    from rumen.storage import BacklogMiningOperations, CurationStore, MiningFamilyDisposition
 
 
 @dataclass(slots=True)
@@ -80,7 +77,7 @@ def _utcnow() -> datetime:
     return datetime.now(UTC)
 
 
-def _stable_identity(entity: TopicEntity) -> dict[str, Any]:
+def _stable_identity(entity: MiningTopic) -> dict[str, Any]:
     return {
         "id": entity.id,
         "stable_id_kind": entity.stable_id_kind,
@@ -90,7 +87,7 @@ def _stable_identity(entity: TopicEntity) -> dict[str, Any]:
 
 
 def _canonical_inventory_match_identity(
-    entity: TopicEntity, target: TargetTemplate, item: TaskInventoryItem
+    entity: MiningTopic, target: TargetTemplate, item: TaskInventoryItem
 ) -> str:
     return json.dumps(
         {
@@ -104,7 +101,7 @@ def _canonical_inventory_match_identity(
     )
 
 
-def _excerpt(item: FeedItem) -> str | None:
+def _excerpt(item: MiningSource) -> str | None:
     content = (item.content or "").strip()
     return content[:1000] if content else None
 
@@ -112,28 +109,33 @@ def _excerpt(item: FeedItem) -> str | None:
 class BacklogMiningService:
     def __init__(
         self,
-        session: Session,
+        session: Session | CurationStore,
         config: PipelineConfig,
         judge: ActionabilityJudge | None = None,
         *,
         task_store_reader: TaskStoreReader | None = None,
         channel: NotificationChannel | None = None,
     ) -> None:
-        self.session = session
+        self.store = SqlAlchemyCurationStore(session) if isinstance(session, Session) else session
         self.config = config
         self.judge = judge or LlmActionabilityJudge(
             config.actionability_command_factory, max_calls=config.actionability_max_calls
         )
         self.task_store_reader = task_store_reader
         self.channel = channel
-        self.repository = CandidateRepository(session)
         self._candidate_phase_started = False
 
     def mine(self, *, now: datetime | None = None, digest_period_days: int = 7) -> MiningResult:
-        now = now or _utcnow()
-        run = BacklogMiningRun(status="running", config_snapshot=self._config_snapshot(), counts={})
-        self.session.add(run)
-        self.session.commit()
+        with self.store.backlog_mining() as operations:
+            self._operations = operations
+            try:
+                return self._mine(now=now or _utcnow(), digest_period_days=digest_period_days)
+            finally:
+                del self._operations
+
+    def _mine(self, *, now: datetime, digest_period_days: int) -> MiningResult:
+        operations = self._operations
+        run_id = operations.start_run(self._config_snapshot())
         self._candidate_phase_started = False
         counts: dict[str, int] = {
             "eligible": 0,
@@ -148,11 +150,14 @@ class BacklogMiningService:
             "mapping_conflicts": 0,
         }
         try:
+            verify_backlog_routes(self.config)
+            if self.config.backlog_auto_held_creation:
+                operations.resume_automatic_promotions()
             resolved = self._resolve_all_targets_before_candidate_writes(
-                run, now=now, digest_period_days=digest_period_days, counts=counts
+                run_id, now=now, digest_period_days=digest_period_days, counts=counts
             )
             self._candidate_phase_started = True
-            for entity, packet, resolution in resolved:
+            for entity_id, packet, resolution in resolved:
                 if resolution.event == "review":
                     continue
                 target = resolution.target
@@ -163,13 +168,18 @@ class BacklogMiningService:
                 if not inventory.available:
                     self._count_skip(counts, "task_inventory_unavailable")
                     continue
-                family = self.repository.find_by_family_key(
-                    topic_entity_id=entity.id, target_identity=target.target_identity
+                evidence = self._candidate_evidence(packet)
+                disposition, incomplete = operations.observe_candidate_family(
+                    entity_id,
+                    target.target_identity,
+                    inventory,
+                    run_id,
+                    evidence,
+                    check_incomplete=self.config.backlog_auto_held_creation,
                 )
-                disposition = self._route_existing_family(family, packet, inventory, run)
                 if disposition is None:
                     disposition = self._route_discovered_inventory_match(
-                        entity, target, packet, inventory, run
+                        operations.topic(entity_id), target, packet, inventory, run_id, evidence
                     )
                 if disposition is not None:
                     counts["existing_family"] += 1
@@ -177,19 +187,22 @@ class BacklogMiningService:
                         counts["family_reviews"] += 1
                         self._notify(
                             "Rumen backlog task requires review",
-                            f"Closed task observed for candidate family of entity {entity.id}.",
+                            f"Closed task observed for candidate family of entity {entity_id}.",
                         )
+                    continue
+                if incomplete:
+                    self._count_skip(counts, "incomplete_draft")
                     continue
                 result = self.judge.evaluate(packet, target)
                 if result.outcome != "actionable" or result.candidate_draft is None:
                     counts["abstained"] += 1
                     continue
-                fingerprint = self._fingerprint(entity.id, target.target_identity, result)
-                existing = self.repository._active_candidate(fingerprint)
-                self.repository.create_candidate(
+                verify_backlog_routes(self.config)
+                fingerprint = self._fingerprint(entity_id, target.target_identity, result)
+                candidate, suppressed = operations.create_draft(
                     fingerprint=fingerprint,
                     target_identity=target.target_identity,
-                    topic_entity_id=entity.id,
+                    topic_entity_id=entity_id,
                     digest_id=packet["digest"]["id"] if packet["digest"] else None,
                     source_snapshot=packet,
                     content_snapshot=result.candidate_draft,
@@ -199,43 +212,75 @@ class BacklogMiningService:
                         "evaluator_provenance": result.evaluator_provenance,
                     },
                     configuration_snapshot={
+                        "route_revision": self.config.backlog_route_revision,
                         "target_identity": target.target_identity,
                         "beads_repo_identity": target.beads_repo_identity,
                         "task_store": target.task_store,
+                        "task_store_path": str(
+                            self.config.backlog_task_store_paths[target.beads_repo_identity]
+                        )
+                        if target.beads_repo_identity in self.config.backlog_task_store_paths
+                        else None,
                         "template_revision": target.template_revision,
                     },
-                    evidence=self._candidate_evidence(packet),
+                    evidence=evidence,
                 )
-                if existing is None:
+                if self.config.backlog_auto_held_creation:
+                    missing = self._automatic_draft_missing_fields(candidate)
+                    if missing:
+                        operations.record_incomplete_draft(candidate.id, missing)
+                    else:
+                        self._promote_automatic(candidate)
+                if not suppressed:
                     counts["drafted"] += 1
                 else:
                     counts["suppressed"] += 1
-            run.status = "completed"
-            run.counts = counts
-            run.completed_at = _utcnow()
-            self.session.commit()
-            return MiningResult(run.id, counts)
+            operations.complete_run(run_id, counts, _utcnow())
+            return MiningResult(run_id, counts)
         except Exception as exc:
-            self.session.rollback()
-            failed = self.session.get(BacklogMiningRun, run.id)
-            if failed is not None:
-                failed.status = "failed"
-                failed.counts = counts
-                failed.error_payload = {"type": type(exc).__name__, "message": str(exc)}
-                failed.completed_at = _utcnow()
-                self.session.commit()
-            raise BacklogMiningFailure(run.id, exc) from exc
+            operations.fail_run(
+                run_id, counts, {"type": type(exc).__name__, "message": str(exc)}, _utcnow()
+            )
+            raise BacklogMiningFailure(run_id, exc) from exc
         finally:
             self._candidate_phase_started = False
 
+    def _promote_automatic(self, candidate: MiningCandidate) -> None:
+        self._operations.promote_automatic(candidate.id)
+
+    def _automatic_draft_missing_fields(self, candidate: MiningCandidate) -> list[str]:
+        draft = candidate.content_snapshot
+        missing = [
+            name
+            for name in ("title", "rationale")
+            if not isinstance(draft.get(name), str) or not draft[name].strip()
+        ]
+        criteria = draft.get("acceptance_criteria")
+        if (
+            not isinstance(criteria, list)
+            or not criteria
+            or not all(
+                isinstance(item, dict)
+                and all(
+                    isinstance(item.get(key), str) and item[key].strip()
+                    for key in ("check", "expected_result")
+                )
+                for item in criteria
+            )
+        ):
+            missing.append("acceptance_criteria")
+        if not self._operations.has_candidate_evidence_links(candidate.id):
+            missing.append("evidence")
+        return missing
+
     def _resolve_all_targets_before_candidate_writes(
         self,
-        run: BacklogMiningRun,
+        run_id: int,
         *,
         now: datetime,
         digest_period_days: int,
         counts: dict[str, int],
-    ) -> list[tuple[TopicEntity, dict[str, Any], TargetResolution]]:
+    ) -> list[tuple[int, dict[str, Any], TargetResolution]]:
         """Persist durable mapping receipts before the run accumulates candidate work.
 
         A mapping may already be durable in configuration, so its database receipt must
@@ -243,26 +288,49 @@ class BacklogMiningService:
         phase makes that narrow commit occur before this session contains any candidate
         write; candidate creation then remains one rollback unit through the run boundary.
         """
-        resolved: list[tuple[TopicEntity, dict[str, Any], TargetResolution]] = []
-        for entity in self._ranked_entities():
-            packet, reason = self.build_source_packet(
-                entity, now=now, digest_period_days=digest_period_days
+        resolved: list[tuple[int, dict[str, Any], TargetResolution]] = []
+        operations = self._operations
+        revision = self.config.backlog_route_revision
+        notified, linked = operations.routing_history(revision) if revision else (set(), {})
+        for entity_id in operations.ranked_topic_ids():
+            entity = operations.topic(entity_id)
+            packet, reason = self._build_source_packet(
+                operations, entity, now=now, digest_period_days=digest_period_days
             )
             if reason is not None:
                 self._count_skip(counts, reason)
                 continue
             assert packet is not None
             counts["eligible"] += 1
-            resolution = self._resolve_target(entity)
+            if revision and not entity.category:
+                self._count_skip(counts, "missing_category")
+                continue
+            if entity.category and entity.category.casefold() in {
+                name.casefold() for name in self.config.backlog_excluded_categories
+            }:
+                self._count_skip(counts, "excluded_category")
+                continue
+            resolution = self._resolve_topic_target(operations, entity.id, entity.category)
+            if resolution.target and linked.get(entity_id, set()) - {
+                resolution.target.target_identity
+            }:
+                resolution = TargetResolution(
+                    None, "review", entity.category, 0.0, resolution.trusted_category
+                )
+                counts["mapping_conflicts"] += 1
             if resolution.event in {"created", "resolved_conflict", "review"}:
-                self._record_mapping_decision(run, entity, resolution)
+                self._record_mapping_decision(
+                    run_id, entity_id, resolution, notify=resolution.category not in notified
+                )
+                if revision and resolution.event == "review":
+                    notified.add(resolution.category)
             if resolution.event == "created":
                 counts["mapping_created"] += 1
             if resolution.event == "resolved_conflict":
                 counts["mapping_conflicts"] += 1
             if resolution.event == "review":
                 counts["mapping_reviews"] += 1
-            resolved.append((entity, packet, resolution))
+            resolved.append((entity_id, packet, resolution))
         return resolved
 
     @staticmethod
@@ -274,17 +342,29 @@ class BacklogMiningService:
     def build_source_packet(
         self, entity: TopicEntity, *, now: datetime, digest_period_days: int = 7
     ) -> tuple[dict[str, Any] | None, str | None]:
+        with self.store.backlog_mining() as operations:
+            return self._build_source_packet(
+                operations,
+                project_mining_topic(entity),
+                now=now,
+                digest_period_days=digest_period_days,
+            )
+
+    def _build_source_packet(
+        self,
+        operations: BacklogMiningOperations,
+        entity: MiningTopic,
+        *,
+        now: datetime,
+        digest_period_days: int,
+    ) -> tuple[dict[str, Any] | None, str | None]:
         if (
             entity.rank_position is None
             or entity.rank_position > self.config.backlog_max_rank_position
         ):
             return None, "outside_rank_window"
         cutoff = now - timedelta(days=self.config.backlog_max_age_days)
-        items = list(
-            self.session.scalars(
-                select(FeedItem).where(FeedItem.topic_entity_id == entity.id).order_by(FeedItem.id)
-            )
-        )
+        items = operations.sources(entity.id)
         if not items or any(item.published_at < cutoff for item in items):
             return None, "stale_source_claim"
         claims = [
@@ -292,7 +372,7 @@ class BacklogMiningService:
         ]
         if any(claim["quote_or_excerpt"] is None for claim in claims):
             return None, "no_usable_fresh_source_claim"
-        digest = self._current_digest(
+        digest = operations.current_digest(
             entity.id,
             period_start=now - timedelta(days=digest_period_days),
             period_end=now,
@@ -309,41 +389,20 @@ class BacklogMiningService:
             "digest": digest,
         }, None
 
-    def _ranked_entities(self) -> list[TopicEntity]:
-        return list(
-            self.session.scalars(
-                select(TopicEntity)
-                .where(TopicEntity.rank_position.is_not(None))
-                .order_by(TopicEntity.rank_position, TopicEntity.id)
-            )
-        )
-
-    def _current_digest(
-        self, entity_id: int, *, period_start: datetime, period_end: datetime
-    ) -> dict[str, Any] | None:
-        digest = self.session.scalar(
-            select(Digest)
-            .join(DigestEntity, DigestEntity.digest_id == Digest.id)
-            .where(
-                DigestEntity.topic_entity_id == entity_id,
-                Digest.period_start >= period_start,
-                Digest.period_end <= period_end,
-            )
-            .order_by(Digest.period_end.desc(), Digest.id.desc())
-        )
-        if digest is None:
-            return None
-        return {"id": digest.id, "excerpt": digest.content_markdown[:1000]}
-
     def _resolve_target(self, entity: TopicEntity) -> TargetResolution:
-        category = entity.category
+        with self.store.backlog_mining() as operations:
+            return self._resolve_topic_target(operations, entity.id, entity.category)
+
+    def _resolve_topic_target(
+        self, operations: BacklogMiningOperations, entity_id: int, category: str | None
+    ) -> TargetResolution:
         target = self.config.category_to_target_template.get(category or "")
         if target is not None:
             return TargetResolution(
-                target, None, category, 0.0, self._trusted_category(entity, category)
+                target, None, category, 0.0, operations.trusted_category(entity_id, category)
             )
         confidence = mapping_confidence(self.config, category)
-        trusted_category = self._trusted_category(entity, category)
+        trusted_category = operations.trusted_category(entity_id, category)
         if (
             category is not None
             and category in self.config.auto_mappable_categories
@@ -362,101 +421,27 @@ class BacklogMiningService:
             )
         return TargetResolution(None, "review", category, confidence, trusted_category)
 
-    def _trusted_category(self, entity: TopicEntity, category: str | None) -> bool:
-        """Only human/rule-owned taxonomy decisions may create a new routing entry."""
-        if category is None:
-            return False
-        human_entity_category = self.session.scalar(
-            select(ItemConcept.id)
-            .join(SkosConcept, SkosConcept.id == ItemConcept.concept_id)
-            .where(
-                ItemConcept.item_table == "topic_entities",
-                ItemConcept.item_id == entity.id,
-                ItemConcept.facet == "topic",
-                ItemConcept.method.startswith("human:"),
-                SkosConcept.pref_label == category,
-            )
-            .limit(1)
-        )
-        if human_entity_category is not None:
-            return True
-        return (
-            self.session.scalar(
-                select(FeedItem.id)
-                .where(
-                    FeedItem.topic_entity_id == entity.id,
-                    FeedItem.category == category,
-                    or_(
-                        FeedItem.classification_method == "rule",
-                        FeedItem.classification_method.startswith("human:"),
-                    ),
-                )
-                .limit(1)
-            )
-            is not None
-        )
-
     def _inventory_for(self, target: TargetTemplate) -> TaskInventory:
-        reader = self.task_store_reader or BeadsTaskStoreReader(target.task_store)
+        directory = self.config.backlog_task_store_paths.get(target.beads_repo_identity)
+        if self.config.backlog_task_store_paths and directory is None:
+            return TaskInventory.unavailable("no configured task store path for target repository")
+        reader = self.task_store_reader or BeadsTaskStoreReader(
+            target.task_store, directory=directory
+        )
         try:
             return reader.list_inventory()
-        except Exception as exc:  # a third-party reader is also fail-closed
+        except Exception as exc:
             return TaskInventory.unavailable(str(exc))
-
-    def _route_existing_family(
-        self,
-        family: list[BacklogCandidate],
-        packet: dict[str, Any],
-        inventory: TaskInventory,
-        run: BacklogMiningRun,
-    ) -> str | None:
-        observed = {(item.task_store, item.external_task_key): item for item in inventory.items}
-        for candidate in family:
-            links = list(
-                self.session.scalars(
-                    select(BacklogCandidateTaskLink).where(
-                        BacklogCandidateTaskLink.fingerprint == candidate.fingerprint
-                    )
-                )
-            )
-            for link in links:
-                item = observed.get((link.task_store, link.external_task_key))
-                if item is not None and item.state.casefold() in {
-                    "closed",
-                    "done",
-                    "resolved",
-                    "archived",
-                }:
-                    self._record_link_observation(candidate, link, item, run, packet)
-                    return "closed_review"
-            if links:
-                self.repository.append_evidence(candidate.id, self._candidate_evidence(packet))
-                return "linked"
-            match = self.session.scalar(
-                select(BacklogTaskMatch)
-                .where(BacklogTaskMatch.candidate_id == candidate.id)
-                .order_by(BacklogTaskMatch.id.desc())
-            )
-            if match is None:
-                continue
-            item = observed.get((match.task_store, match.external_task_key))
-            if item is None:
-                self.repository.append_evidence(candidate.id, self._candidate_evidence(packet))
-                return "missing_from_complete_inventory"
-            self._record_match_observation(candidate, match, item, run, packet)
-            if item.state.casefold() in {"closed", "done", "resolved", "archived"}:
-                return "closed_review"
-            return "open_unlinked"
-        return None
 
     def _route_discovered_inventory_match(
         self,
-        entity: TopicEntity,
+        entity: MiningTopic,
         target: TargetTemplate,
         packet: dict[str, Any],
         inventory: TaskInventory,
-        run: BacklogMiningRun,
-    ) -> str | None:
+        run_id: int,
+        evidence: list[dict[str, Any]],
+    ) -> MiningFamilyDisposition | None:
         """Attach one deterministic fresh-inventory match before model assessment.
 
         A title match is deliberately exact after whitespace/case normalization.  It
@@ -476,45 +461,26 @@ class BacklogMiningService:
         fingerprint = hashlib.sha256(
             _canonical_inventory_match_identity(entity, target, item).encode("utf-8")
         ).hexdigest()
-        candidate = self.session.scalar(
-            select(BacklogCandidate)
-            .where(BacklogCandidate.fingerprint == fingerprint)
-            .order_by(BacklogCandidate.id)
-        )
         is_closed = item.state.casefold() in {"closed", "done", "resolved", "archived"}
-        if candidate is None:
-            candidate = self.repository.create_candidate(
-                fingerprint=fingerprint,
-                topic_entity_id=entity.id,
-                target_identity=target.target_identity,
-                digest_id=packet["digest"]["id"] if packet["digest"] else None,
-                source_snapshot=packet,
-                content_snapshot={"inventory_match_title": item.title},
-                assessment={"outcome": "inventory_match", "match_method": "canonical_title_exact"},
-                configuration_snapshot={
-                    "target_identity": target.target_identity,
-                    "beads_repo_identity": target.beads_repo_identity,
-                    "task_store": target.task_store,
-                    "template_revision": target.template_revision,
-                },
-                evidence=self._candidate_evidence(packet),
-            )
-            if not is_closed:
-                candidate.state = "knowledge_only"
-        self.session.add(
-            BacklogTaskMatch(
-                candidate_id=candidate.id,
-                mining_run_id=run.id,
-                task_store=item.task_store,
-                external_task_key=item.external_task_key,
-                title=item.title,
-                state=item.state,
-                closure_reason_text=item.closure_reason_text,
-                match_evidence={
-                    "match_method": "canonical_title_exact",
-                    "inventory_checked_at": str(inventory.checked_at),
-                },
-            )
+        self._operations.record_discovered_match(
+            run_id,
+            item,
+            inventory.checked_at,
+            is_closed=is_closed,
+            fingerprint=fingerprint,
+            topic_entity_id=entity.id,
+            target_identity=target.target_identity,
+            digest_id=packet["digest"]["id"] if packet["digest"] else None,
+            source_snapshot=packet,
+            content_snapshot={"inventory_match_title": item.title},
+            assessment={"outcome": "inventory_match", "match_method": "canonical_title_exact"},
+            configuration_snapshot={
+                "target_identity": target.target_identity,
+                "beads_repo_identity": target.beads_repo_identity,
+                "task_store": target.task_store,
+                "template_revision": target.template_revision,
+            },
+            evidence=evidence,
         )
         return "closed_review" if is_closed else "open_unlinked"
 
@@ -522,89 +488,8 @@ class BacklogMiningService:
     def _normalized_inventory_title(title: str) -> str:
         return " ".join(title.casefold().split())
 
-    def _record_link_observation(
-        self,
-        candidate: BacklogCandidate,
-        link: BacklogCandidateTaskLink,
-        item: TaskInventoryItem,
-        run: BacklogMiningRun,
-        packet: dict[str, Any],
-    ) -> None:
-        """Persist the closed linked-task observation before surfacing its review."""
-        link.last_observed_title = item.title
-        link.last_observed_state = item.state
-        link.last_observed_closure_reason = item.closure_reason_text
-        link.checked_at = _utcnow()
-        self.session.add(
-            BacklogTaskMatch(
-                candidate_id=candidate.id,
-                mining_run_id=run.id,
-                task_store=item.task_store,
-                external_task_key=item.external_task_key,
-                title=item.title,
-                state=item.state,
-                closure_reason_text=item.closure_reason_text,
-                match_evidence={
-                    "task_link_id": link.id,
-                    "inventory_checked_at": str(item.updated_at),
-                },
-            )
-        )
-        evidence = self._candidate_evidence(packet)
-        evidence.append(
-            {
-                "kind": "task_inventory_match",
-                "excerpt": item.title,
-                "metadata": {
-                    "task_store": item.task_store,
-                    "external_task_key": item.external_task_key,
-                    "state": item.state,
-                    "closure_reason_text": item.closure_reason_text,
-                },
-            }
-        )
-        self.repository.append_evidence(candidate.id, evidence)
-
-    def _record_match_observation(
-        self,
-        candidate: BacklogCandidate,
-        prior: BacklogTaskMatch,
-        item: TaskInventoryItem,
-        run: BacklogMiningRun,
-        packet: dict[str, Any],
-    ) -> None:
-        self.session.add(
-            BacklogTaskMatch(
-                candidate_id=candidate.id,
-                mining_run_id=run.id,
-                task_store=item.task_store,
-                external_task_key=item.external_task_key,
-                title=item.title,
-                state=item.state,
-                closure_reason_text=item.closure_reason_text,
-                match_evidence={
-                    "prior_match_id": prior.id,
-                    "inventory_checked_at": str(item.updated_at),
-                },
-            )
-        )
-        evidence = self._candidate_evidence(packet)
-        evidence.append(
-            {
-                "kind": "task_inventory_match",
-                "excerpt": item.title,
-                "metadata": {
-                    "task_store": item.task_store,
-                    "external_task_key": item.external_task_key,
-                    "state": item.state,
-                    "closure_reason_text": item.closure_reason_text,
-                },
-            }
-        )
-        self.repository.append_evidence(candidate.id, evidence)
-
     def _record_mapping_decision(
-        self, run: BacklogMiningRun, entity: TopicEntity, resolution: TargetResolution
+        self, run_id: int, entity_id: int, resolution: TargetResolution, *, notify: bool = True
     ) -> None:
         if self._candidate_phase_started:
             raise RuntimeError("mapping decisions must be recorded before candidate writes begin")
@@ -613,15 +498,16 @@ class BacklogMiningService:
             "resolved_conflict": "resolved_conflict",
             "review": "review_required",
         }[resolution.event or "review"]
-        review = BacklogMappingReview(
-            mining_run_id=run.id,
-            topic_entity_id=entity.id,
+        self._operations.stage_mapping_review(
+            mining_run_id=run_id,
+            topic_entity_id=entity_id,
             category=resolution.category,
             status=status,
             confidence=resolution.confidence,
             threshold=self.config.auto_create_mapping_confidence_threshold,
             target_identity=resolution.target.target_identity if resolution.target else None,
             decision_inputs={
+                "route_revision": self.config.backlog_route_revision,
                 "auto_create_mapping": self.config.auto_create_mapping,
                 "auto_mappable_categories": list(self.config.auto_mappable_categories),
                 "trusted_category": resolution.trusted_category,
@@ -630,24 +516,20 @@ class BacklogMiningService:
                 else None,
             },
         )
-        self.session.add(review)
-        self.session.flush()
-        if resolution.event == "review":
-            review.notification_status, review.notification_error = self._notify(
+        notification = None
+        if resolution.event == "review" and notify:
+            notification = self._notify(
                 "Rumen backlog mapping requires review",
-                f"Category {resolution.category!r} was not auto-mapped for entity {entity.id}.",
+                f"Category {resolution.category!r} was not auto-mapped for entity {entity_id}.",
             )
-        # A category mapping is an external, already-durable config mutation. This
-        # preflight happens before candidate writes, so the receipt's commit cannot
-        # make any candidate work durable before the run boundary.
-        self.session.commit()
+        self._operations.publish_mapping_review(notification)
 
     def _notify(self, subject: str, body: str) -> tuple[str, str | None]:
         if self.channel is None:
             return "not_configured", None
         try:
             return ("sent" if self.channel.send(subject, body) else "delivery_failed"), None
-        except Exception as exc:  # a notification cannot create a draft or mask its review record
+        except Exception as exc:
             return "alert_error", repr(exc)
 
     @staticmethod
@@ -669,6 +551,7 @@ class BacklogMiningService:
 
     def _config_snapshot(self) -> dict[str, Any]:
         return {
+            "route_revision": self.config.backlog_route_revision,
             "category_to_target_template": {
                 key: value.target_identity
                 for key, value in self.config.category_to_target_template.items()

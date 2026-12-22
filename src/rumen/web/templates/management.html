@@ -1,0 +1,8 @@
+{% extends "base.html" %}
+{% block head %}
+<meta name="htmx-config" content='{"responseHandling":[{"code":"204","swap":false},{"code":"[23]..","swap":true},{"code":"422","swap":true,"error":true,"target":"#management-error","swapOverride":"innerHTML"},{"code":"[45]..","swap":false,"error":true}]}'>
+{% endblock %}
+{% block content %}
+<div id="management-error" aria-live="polite"></div>
+{% block management_content %}{% endblock %}
+{% endblock %}

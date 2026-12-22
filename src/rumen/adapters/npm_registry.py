@@ -12,17 +12,15 @@ import urllib.parse
 from collections.abc import Callable
 from datetime import datetime
 
-from rumen.net_safety import open_public_request
+from rumen.adapters.http_retry import read_public_text
 
 Fetcher = Callable[[str], str]
 
-# Non-version keys in the registry's ``time`` object.
 _NON_VERSION_KEYS = frozenset({"created", "modified"})
 
 
 def _http_get(url: str) -> str:
-    with open_public_request(url, timeout=30) as resp:
-        return resp.read().decode("utf-8")
+    return read_public_text(url)
 
 
 class NpmRegistryAdapter:
@@ -34,14 +32,9 @@ class NpmRegistryAdapter:
         self._fetcher = fetcher or _http_get
 
     def source_name(self) -> str:
-        # Per-package identity, NOT the bare type — same reason as the GitHub adapter: this is
-        # the high-water-mark cursor key and dedup namespace, so each tracked package must be
-        # distinct (a shared "npm_registry" would share one cursor across all packages and
-        # collide on identical version tags).
         return f"npm_registry:{self.package}"
 
     def registry_url(self) -> str:
-        # Registry paths keep the '@scope/name' unencoded except the '/'.
         return f"https://registry.npmjs.org/{urllib.parse.quote(self.package, safe='@/')}"
 
     def fetch_new(self, since: datetime | None):

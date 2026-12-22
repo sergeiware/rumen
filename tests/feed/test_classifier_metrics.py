@@ -7,7 +7,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from rumen.classifier.cascade import ClassificationError
+from rumen.classifier.cascade import ClassificationError, classify_pending_items
 from rumen.classifier.metrics import (
     fail_pass,
     finalize_pass,
@@ -20,6 +20,7 @@ from rumen.models import (
     FeedItem,
     SkosConcept,
 )
+from rumen.storage import SqlAlchemyCurationStore
 from rumen.taxonomy.hmc.fit import FacetFitReport
 from rumen.taxonomy.hmc.gold_eval import GoldEvaluation
 
@@ -128,6 +129,28 @@ def test_given_hmc_and_tier2_decisions_when_pipeline_completes_then_persists_fac
         == 0.5
     )
     assert result.classifier_alarms[0]["rate"] == 1.0
+
+
+def test_given_engine_backed_store_when_classifying_then_checkpoint_and_row_are_durable(session):
+    _concept(session, "topic", "tool")
+    item = _item(session, "one")
+    item.source = "github_releases"
+    item_id = item.id
+    session.commit()
+    store = SqlAlchemyCurationStore(session.get_bind())
+
+    with store.classification() as classification:
+        pass_id = classification.start_classification_pass(
+            report_metadata={}, tau_class=0.75, classifier_path=None
+        )
+        assert classify_pending_items(classification, commit_batch_size=1)["rule"] == 1
+        classification.complete_classification_pass()
+
+    (snapshot,) = store.classifier_snapshots()
+    assert snapshot["classification_pass_id"] == pass_id
+    assert snapshot["processed_item_cursor"] == item_id
+    assert snapshot["facets"]["topic"]["tier0_resolved"] == 1
+    assert session.get(FeedItem, item_id).category == "tool"
 
 
 def test_given_source_categorized_bookmark_when_starting_pass_then_its_id_is_within_high_water(

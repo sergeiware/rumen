@@ -19,7 +19,6 @@ import numpy as np
 
 from rumen.embeddings import EmbeddingProvider, get_default_provider
 
-# Default gate threshold before empirical calibration (design D-12; heuristic 0.75).
 DEFAULT_TAU_CLASS = 0.75
 
 
@@ -154,14 +153,14 @@ def calibrate_tau(
     for text, gold in labeled:
         pred, conf = classifier.predict(text)
         scored.append((conf, pred == gold))
-    scored.sort(reverse=True)  # highest confidence first
+    scored.sort(reverse=True)
 
     best_tau = None
     correct = 0
     for accepted, (conf, is_correct) in enumerate(scored, start=1):
         correct += int(is_correct)
         if correct / accepted >= target_precision:
-            best_tau = conf  # threshold that still holds precision
+            best_tau = conf
         else:
             break
     return best_tau if best_tau is not None else default
@@ -243,7 +242,6 @@ class FacetHMCClassifier:
                 parent_ids = self.parents.get(concept_id, frozenset())
                 if parent_ids & remaining:
                     continue
-                # Every known parent must already have been accepted above the same floor.
                 if parent_ids and not parent_ids.issubset(assignments):
                     remaining.remove(concept_id)
                     progressed = True
@@ -254,7 +252,6 @@ class FacetHMCClassifier:
                 progressed = True
                 break
             if not progressed:
-                # A malformed cyclic SKOS path cannot establish a valid top-down assignment.
                 break
         return assignments
 

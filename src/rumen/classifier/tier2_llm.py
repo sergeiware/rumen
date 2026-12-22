@@ -5,9 +5,13 @@ from __future__ import annotations
 import logging
 import subprocess
 from collections.abc import Sequence
+from typing import TYPE_CHECKING
 
 from rumen.llm import LlmCommand, LlmUnavailable, parse_json_response
-from rumen.models import SkosConcept
+
+if TYPE_CHECKING:
+    from rumen.classifier.cascade import ClassificationConcept
+    from rumen.models import SkosConcept
 
 logger = logging.getLogger(__name__)
 
@@ -23,7 +27,11 @@ Item content: {content}
 
 
 def build_prompt(
-    title: str, content: str | None, *, facet: str, concepts: Sequence[SkosConcept]
+    title: str,
+    content: str | None,
+    *,
+    facet: str,
+    concepts: Sequence[SkosConcept | ClassificationConcept],
 ) -> str:
     allowed = ", ".join(f"{concept.id}:{concept.pref_label}" for concept in concepts)
     return _PROMPT.format(
@@ -36,7 +44,7 @@ def classify_tier2(
     content: str | None,
     *,
     facet: str,
-    concepts: Sequence[SkosConcept],
+    concepts: Sequence[SkosConcept | ClassificationConcept],
     llm_command: LlmCommand,
 ) -> dict[int, float] | None:
     """Return validated active concept ids for ``facet`` or ``None`` without mutation."""

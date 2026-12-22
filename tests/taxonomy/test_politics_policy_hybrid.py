@@ -68,8 +68,6 @@ def test_eurovoc_when_imported_then_uses_0431_close_match_and_preserves_provenan
             "reviewer, review_date FROM skos_relations WHERE relation_type='closeMatch'"
         )
     ).one()
-    # SQLite has no native DATE type and round-trips it as text; Postgres returns a
-    # real `date` object. Compare via str() so the assertion holds on both dialects.
     assert row[:5] == ("rumen-topic", "1", "eurovoc", "4.24", "taxonomy-reviewer")
     assert str(row[5]) == "2026-07-19"
 

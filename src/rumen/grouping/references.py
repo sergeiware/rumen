@@ -14,8 +14,6 @@ from rumen.models import (
     TopicEntity,
 )
 
-# Every FK discovered from metadata needs an explicit policy. A new reference must
-# be reviewed rather than silently cascaded away or guessed to be collision-free.
 ENTITY_REFERENCE_POLICIES = {
     ("feed_items", "topic_entity_id"): "repoint",
     ("merge_log", "topic_entity_id"): "repoint",
@@ -46,8 +44,6 @@ def repoint_entity_references(session: Session, keep: TopicEntity, drop: TopicEn
     models = {mapper.local_table: mapper.class_ for mapper in Base.registry.mappers}
     for key, column in columns.items():
         if ENTITY_REFERENCE_POLICIES[key] == "repoint":
-            # These FKs participate in no unique key, so retain every row, including
-            # all human mapping reviews and candidates with their dependent history.
             session.execute(
                 update(models[column.table]).where(column == drop.id).values({column.name: keep.id})
             )
@@ -64,7 +60,6 @@ def repoint_entity_references(session: Session, keep: TopicEntity, drop: TopicEn
         if existing is None:
             membership.topic_entity_id = keep.id
         else:
-            # One membership per digest: retain the better historical rank.
             if membership.rank is not None and (
                 existing.rank is None or membership.rank < existing.rank
             ):
@@ -73,7 +68,6 @@ def repoint_entity_references(session: Session, keep: TopicEntity, drop: TopicEn
 
     _repoint_merge_candidates(session, keep.id, drop.id)
     _repoint_concepts(session, keep, drop)
-    # Corrections are append-only review evidence, not a unique projection.
     session.execute(
         update(ClassificationCorrection)
         .where(
@@ -102,8 +96,6 @@ def _repoint_merge_candidates(session: Session, keep_id: int, drop_id: int) -> N
         groups[pair].append(row)
     winners = []
     for pair, rows in groups.items():
-        # Preserve human decisions over pending proposals. On collision a rejected
-        # decision is the safer veto; within that priority retain the newer review.
         winner = max(
             rows,
             key=lambda row: (
@@ -117,10 +109,8 @@ def _repoint_merge_candidates(session: Session, keep_id: int, drop_id: int) -> N
         for row in rows:
             if row is not winner:
                 session.delete(row)
-    # Delete collisions before UPDATEs, since SQLAlchemy flushes updates first.
     session.flush()
     for (a_id, b_id), row in winners:
-        # A self-pair retains the absorbed pair's review as inert audit history.
         row.entity_a_id, row.entity_b_id = a_id, b_id
     session.flush()
 
@@ -137,8 +127,6 @@ def _repoint_concepts(session: Session, keep: TopicEntity, drop: TopicEntity) ->
     winners = []
     human_topics = []
     for rows in groups.values():
-        # Human assignments take precedence; keep the newer human assignment or,
-        # for machine projections, the higher confidence then the newer assignment.
         winner = max(
             rows,
             key=lambda row: (
@@ -156,7 +144,6 @@ def _repoint_concepts(session: Session, keep: TopicEntity, drop: TopicEntity) ->
                 session.delete(row)
     if human_topics:
         latest = max(human_topics, key=lambda row: (row.created_at, row.id))
-        # Retain the scalar derived when the most recent human topic was reviewed.
         if latest.item_id == drop.id:
             keep.category = drop.category
     session.flush()

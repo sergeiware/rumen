@@ -12,6 +12,7 @@ from rumen.backlog_mining.repository import (
     StaleHeadError,
     UnsupportedActionError,
 )
+from rumen.storage import SqlAlchemyCurationStore
 
 
 def _candidate(repo: CandidateRepository, fingerprint: str = "family") -> BacklogCandidate:
@@ -49,6 +50,39 @@ def _assert_one_active(session) -> None:
     assert (
         sum(state in {"draft", "accepted", "edited", "deferred"} for state in states.values()) == 1
     )
+
+
+def test_given_review_history_when_stale_undo_and_redo_then_store_preserves_the_head(session):
+    candidate = _candidate(CandidateRepository(session))
+    candidate_id, fingerprint = candidate.id, candidate.fingerprint
+    session.commit()
+    store = SqlAlchemyCurationStore(session.get_bind())
+
+    with store.backlog_review(write=True) as review:
+        accepted = review.record_backlog_disposition(
+            str(candidate_id), action="accept", actor="reviewer", rationale="Accept evidence"
+        )
+
+    with pytest.raises(StaleHeadError), store.backlog_review(write=True) as review:
+        review.record_backlog_disposition(
+            str(candidate_id),
+            action="reject",
+            actor="reviewer",
+            rationale="Stale review",
+            expected_head="stale",
+        )
+
+    store.undo_backlog_disposition(fingerprint, actor="reviewer", rationale="Undo acceptance")
+    assert store.backlog_candidate_review(str(candidate_id))["candidate"]["state"] == "draft"
+    store.redo_backlog_disposition(fingerprint, actor="reviewer", rationale="Redo acceptance")
+    review = store.backlog_candidate_review(str(candidate_id))
+    assert review["candidate"]["state"] == "accepted"
+    assert review["disposition_history"][0]["frame_id"] == accepted.frame_id
+    assert [frame["action"] for frame in review["disposition_history"]] == [
+        "accept",
+        "undo",
+        "redo",
+    ]
 
 
 def test_transition_when_invalid_input_then_returns_typed_error_without_history_or_state_change(

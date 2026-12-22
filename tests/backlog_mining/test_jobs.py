@@ -151,3 +151,67 @@ def test_mining_alert_when_another_run_starts_then_updates_the_failed_run_only(s
 
     assert session.get(BacklogMiningRun, first.id).error_payload["alert_status"] == "not_configured"
     assert session.get(BacklogMiningRun, second.id).error_payload is None
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(2)])
+def test_given_process_interrupt_when_mining_alert_runs_then_it_propagates(
+    session, interrupt: BaseException
+) -> None:
+    run = BacklogMiningRun(status="failed", config_snapshot={}, counts={}, error_payload={})
+    session.add(run)
+    session.commit()
+
+    with pytest.raises(type(interrupt)):
+        _record_mining_alert(
+            session,
+            RuntimeError("mining failed"),
+            run_id=run.id,
+            channel=_Channel(interrupt),
+            channel_setup_error=None,
+        )
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt(), SystemExit(2)])
+def test_given_process_interrupt_when_backlog_mining_runs_then_it_propagates(
+    session, interrupt: BaseException
+) -> None:
+    now = datetime.now(UTC)
+    entity = TopicEntity(
+        canonical_title="Interrupt Candidate",
+        canonical_url="https://example.test/interrupt-candidate",
+        category="engineering",
+        earliest_seen=now,
+        source_count=1,
+        rank_position=0,
+    )
+    session.add(entity)
+    session.flush()
+    session.add(
+        FeedItem(
+            source="test",
+            source_id="source-interrupt",
+            url="https://example.test/source-interrupt",
+            title="Interrupt Source",
+            content="evidence",
+            published_at=now,
+            topic_entity_id=entity.id,
+        )
+    )
+    session.commit()
+
+    class _InterruptingJudge:
+        def evaluate(self, _packet, _target):
+            raise interrupt
+
+    with pytest.raises(type(interrupt)):
+        run_backlog_mining(
+            session,
+            config=PipelineConfig(
+                category_to_target_template={
+                    "engineering": TargetTemplate("owner/repo", "beads", "v1")
+                }
+            ),
+            judge=_InterruptingJudge(),
+            channel=_Channel(True),
+            task_store_reader=_Reader(),
+        )

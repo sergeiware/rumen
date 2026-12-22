@@ -33,7 +33,7 @@ def gate_label_issues(
         raise ValueError("pred_probs must have one row per label and one column per class")
     try:
         from cleanlab.rank import get_label_quality_scores
-    except ImportError as exc:  # optional extra keeps base installs lightweight
+    except ImportError as exc:
         raise RuntimeError("cleanlab is required for HMC fitting; install rumen[hmc-fit]") from exc
 
     quality_scores = get_label_quality_scores(
@@ -42,7 +42,6 @@ def gate_label_issues(
         method="self_confidence",
     )
     number_to_exclude = int(np.ceil(len(labels) * noise_fraction))
-    # Lowest cleanlab quality score = least confidence in the supplied bootstrap label.
     excluded_indices = tuple(
         sorted(
             int(index) for index in np.argsort(quality_scores, kind="stable")[:number_to_exclude]

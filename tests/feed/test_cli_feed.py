@@ -93,6 +93,90 @@ def test_given_host_mismatch_when_running_then_json_and_one_warning_report_skip(
     assert records[0].levelno == logging.WARNING
 
 
+@pytest.fixture
+def offline_run_config(tmp_path, monkeypatch):
+    token_env = "RUMEN_TEST_MISSING_GITHUB_TOKEN"
+    monkeypatch.delenv(token_env, raising=False)
+    bookmarks = tmp_path / "Bookmarks"
+    config = tmp_path / "rumen.json"
+    config.write_text(
+        json.dumps(
+            {
+                "classifier_escalation_alarm_threshold": 0.25,
+                "sources": [
+                    {
+                        "type": "github_stars_list",
+                        "token_env": token_env,
+                        "list_name": "Offline",
+                    },
+                    {
+                        "type": "chrome_bookmarks",
+                        "bookmarks_path": str(bookmarks),
+                        "profile": "Default",
+                    },
+                ],
+            }
+        )
+    )
+    return config, bookmarks
+
+
+def test_given_one_failed_source_when_running_then_exits_zero_and_reports_failure(
+    session, offline_run_config, capsys
+) -> None:
+    config, bookmarks = offline_run_config
+    bookmarks.write_text(
+        json.dumps(
+            {
+                "roots": {
+                    "bookmark_bar": {
+                        "children": [
+                            {
+                                "type": "url",
+                                "guid": "11111111-1111-4111-8111-111111111111",
+                                "name": "Example",
+                                "url": "https://example.test/",
+                                "date_added": "13420000000000000",
+                            }
+                        ]
+                    }
+                }
+            }
+        )
+    )
+    failed_source = "github_stars_list:Offline"
+    healthy_source = "chrome_bookmarks:Default"
+
+    assert run(["run", "--config", str(config)], session) == 0
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert summary["ok"] is True
+    assert summary["ingested"][healthy_source] == 1
+    assert summary["failed_sources"] == [failed_source]
+    assert "warning:" in output.err and failed_source in output.err
+
+    assert run(["feed", "health", "--json"], session) == 1
+    health = json.loads(capsys.readouterr().out)
+    assert {source["source"]: source["last_status"] for source in health["sources"]} == {
+        failed_source: "failed",
+        healthy_source: "completed",
+    }
+
+
+def test_given_all_sources_failed_when_running_then_exits_nonzero_and_reports_failures(
+    session, offline_run_config, capsys
+) -> None:
+    config, _ = offline_run_config
+
+    assert run(["run", "--config", str(config)], session) == 1
+    output = capsys.readouterr()
+    summary = json.loads(output.out)
+    assert summary["ok"] is False
+    assert summary["failed_sources"] == ["github_stars_list:Offline", "chrome_bookmarks:Default"]
+    assert "warning:" in output.err
+    assert all(source in output.err for source in summary["failed_sources"])
+
+
 def _seed(session) -> None:
     session.add(FeedView(name="AI/ML", filter_json={"category": ["tool", "paper"]}))
     for sid, cat in [("t1", "tool"), ("pol1", "politics")]:
@@ -114,7 +198,7 @@ def test_cli_items_view_filters(session, capsys) -> None:
     code = run(["feed", "items", "--view", "AI/ML"], session)
     assert code == 0
     out = json.loads(capsys.readouterr().out)
-    assert {i["category"] for i in out} == {"tool"}  # only tool present in this seed
+    assert {i["category"] for i in out} == {"tool"}
 
 
 def test_cli_items_ad_hoc_category(session, capsys) -> None:
@@ -153,9 +237,7 @@ def test_cli_digest_missing_exits_nonzero(session, capsys) -> None:
 
 
 def test_cli_run_with_digest_flag_is_end_to_end(session, capsys, tmp_path) -> None:
-    # `rumen run --digest` runs the pipeline THEN synthesizes the digest in one command.
     cfg = tmp_path / "rumen.json"
-    # A tiny stdin-reading LLM stub that emits valid empty-section digest JSON.
     cfg.write_text(
         json.dumps(
             {
@@ -176,17 +258,15 @@ def test_cli_run_with_digest_flag_is_end_to_end(session, capsys, tmp_path) -> No
     code = run(["run", "--config", str(cfg), "--digest"], session)
     assert code == 0
     assert json.loads(capsys.readouterr().out.splitlines()[0])["skipped_for_host"] == []
-    assert session.query(Digest).count() == 1  # the refresh produced a digest end-to-end
+    assert session.query(Digest).count() == 1
 
 
 def test_cli_run_digest_flag_without_llm_produces_extractive_digest(session, tmp_path) -> None:
-    # D-21: the digest defaults to the zero-LLM extractive path, so `--digest` produces a
-    # digest even with no llm_command configured (no more skip).
     cfg = tmp_path / "rumen.json"
     cfg.write_text(json.dumps({"sources": [], "classifier_escalation_alarm_threshold": 0.25}))
     code = run(["run", "--config", str(cfg), "--digest"], session)
     assert code == 0
-    assert session.query(Digest).count() == 1  # extractive digest, no LLM needed
+    assert session.query(Digest).count() == 1
 
 
 def test_cli_digest_without_llm_produces_extractive_digest(session, tmp_path) -> None:

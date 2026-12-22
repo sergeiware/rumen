@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import json
 import re
+import urllib.error
 import urllib.parse
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
 
 from rumen.adapters.base import RawItem
-from rumen.net_safety import open_public_request
+from rumen.adapters.http_retry import read_public_text
 
 Fetcher = Callable[[str], str]
 
@@ -28,8 +29,7 @@ class HfDailyPapersFetchError(RuntimeError):
 
 
 def _http_get(url: str) -> str:
-    with open_public_request(url, timeout=30) as response:
-        return response.read().decode("utf-8")
+    return read_public_text(url)
 
 
 def _utcnow() -> datetime:
@@ -69,7 +69,13 @@ class HfDailyPapersAdapter:
         seen: set[str] = set()
         day = start_day
         while day <= run_date:
-            for item in self._fetch_day(day):
+            try:
+                day_items = self._fetch_day(day)
+            except urllib.error.HTTPError as exc:
+                if day == run_date and exc.code == 400:
+                    break
+                raise
+            for item in day_items:
                 if item.source_id not in seen:
                     seen.add(item.source_id)
                     items.append(item)

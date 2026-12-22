@@ -19,17 +19,25 @@ import logging
 import sqlite3
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 
-from rumen.adapters.base import RawItem
+from rumen.adapters.base import FetchResult, RawItem
 
 logger = logging.getLogger(__name__)
+
+BOOKMARKS_SOURCE = "bookmarks"
+_SYNC_CURSOR_STATE = {"cursor": "synced_at"}
+
+
+def is_bookmarks_source(source: str) -> bool:
+    kind, separator, suffix = source.partition(":")
+    return kind == BOOKMARKS_SOURCE and (not separator or bool(suffix.strip()))
 
 
 class BookmarksSchemaError(RuntimeError):
     """Configured bookmarks database lacks the required schema."""
 
 
-# Documented column subset read from the ``bookmarks`` table.
 _COLUMNS = (
     "tweet_id",
     "text",
@@ -48,17 +56,12 @@ _COLUMNS = (
 )
 
 
-# The bookmarks tool stores `posted_at` in X/Twitter's native format ("Fri Apr 10 03:30:28 +0000
-# 2026"); `synced_at` is ISO-8601. Try both so neither column silently fails to parse.
 _TWITTER_FMT = "%a %b %d %H:%M:%S %z %Y"
 
 
 def _parse_dt(value: str | None) -> datetime | None:
     if not value:
         return None
-    # strptime() takes format positionally (no keyword arg), so a functools.partial can't
-    # supply it out of order here — a lambda is required. The result is made tz-aware two
-    # lines below regardless of which parser matched, so DTZ007 doesn't apply.
     for parse in (
         datetime.fromisoformat,
         lambda v: datetime.strptime(v, _TWITTER_FMT),  # noqa: DTZ007
@@ -98,25 +101,45 @@ class BookmarksAdapter:
         self,
         db_path: str,
         *,
+        name: str = BOOKMARKS_SOURCE,
         table: str = "bookmarks",
         staleness_threshold: timedelta = timedelta(hours=48),
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
+        if not isinstance(name, str) or not is_bookmarks_source(name):
+            raise ValueError("bookmark source name must be 'bookmarks' or 'bookmarks:<name>'")
         self.db_path = db_path
+        self._name = name
         self.table = table
         self.staleness_threshold = staleness_threshold
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self.last_staleness_warning: str | None = None
 
     def source_name(self) -> str:
-        return "bookmarks"
+        return self._name
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
+        uri = Path(self.db_path).absolute().as_uri()
+        conn = sqlite3.connect(f"{uri}?mode=ro", uri=True)
         conn.row_factory = sqlite3.Row
         return conn
 
     def fetch_new(self, since: datetime | None) -> list[RawItem]:
+        items, _ = self._fetch(published_after=since)
+        return items
+
+    def fetch_new_with_state(self, since: datetime | None, state: dict | None) -> FetchResult:
+        synced_from = since if state == _SYNC_CURSOR_STATE else None
+        items, max_synced = self._fetch(synced_from=synced_from)
+        cursor = max(max_synced, synced_from) if max_synced and synced_from else max_synced
+        return FetchResult(items, dict(_SYNC_CURSOR_STATE), {}, high_water_mark=cursor)
+
+    def _fetch(
+        self,
+        *,
+        published_after: datetime | None = None,
+        synced_from: datetime | None = None,
+    ) -> tuple[list[RawItem], datetime | None]:
         columns = ", ".join(self._COLUMNS_SAFE)
         conn = self._connect()
         try:
@@ -131,16 +154,18 @@ class BookmarksAdapter:
             synced = _parse_dt(row["synced_at"])
             if synced and (max_synced is None or synced > max_synced):
                 max_synced = synced
+            if synced_from is not None and synced is not None and synced < synced_from:
+                continue
 
             published = _parse_dt(row["posted_at"])
             if published is None:
-                # Failure path: a NULL/unparseable posted_at is skipped, not fatal.
                 logger.warning(
-                    "bookmarks: skipping tweet_id=%s with missing/unparseable posted_at",
+                    "%s: skipping tweet_id=%s with missing/unparseable posted_at",
+                    self.source_name(),
                     row["tweet_id"],
                 )
                 continue
-            if since is not None and published <= since:
+            if published_after is not None and published <= published_after:
                 continue
 
             metadata = {
@@ -170,7 +195,7 @@ class BookmarksAdapter:
             )
 
         self.last_staleness_warning = self._staleness_warning(max_synced)
-        return items
+        return items, max_synced
 
     def _validate_schema(self, conn: sqlite3.Connection) -> None:
         rows = conn.execute(f"PRAGMA table_info({self._table_safe})").fetchall()
@@ -195,8 +220,6 @@ class BookmarksAdapter:
             )
         return None
 
-    # Identifier allow-listing so the interpolated table/column names can never carry
-    # untrusted SQL (they are code constants, but keep the guard explicit).
     @property
     def _table_safe(self) -> str:
         if not self.table.isidentifier():

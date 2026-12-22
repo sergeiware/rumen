@@ -8,6 +8,7 @@ DOI). PDF SHA-256 needs the file body and is handled at content time, not from a
 
 from __future__ import annotations
 
+import logging
 import re
 from urllib.parse import parse_qs, urlsplit
 
@@ -15,6 +16,8 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.models import StableIdAlias
+
+logger = logging.getLogger(__name__)
 
 _URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 _ARXIV_RE = re.compile(r"(\d{4}\.\d{4,5})(v\d+)?")
@@ -26,7 +29,11 @@ def extract_stable_id(url: str | None) -> tuple[str | None, str | None]:
     """Return ``(kind, value)`` for the URL's work-level identity, or ``(None, None)``."""
     if not url:
         return None, None
-    parts = urlsplit(url)
+    try:
+        parts = urlsplit(url)
+    except ValueError as exc:
+        logger.warning("skipping an unparseable URL for stable-id extraction: %r (%s)", url, exc)
+        return None, None
     host = (parts.hostname or "").lower()
     host = host.removeprefix("www.")
     path = parts.path
@@ -41,7 +48,7 @@ def extract_stable_id(url: str | None) -> tuple[str | None, str | None]:
     if "arxiv.org" in host:
         match = _ARXIV_RE.search(path)
         if match:
-            return "arxiv", match.group(1)  # version-stripped
+            return "arxiv", match.group(1)
 
     if host in {"youtube.com", "m.youtube.com"}:
         vid = parse_qs(parts.query).get("v", [None])[0]

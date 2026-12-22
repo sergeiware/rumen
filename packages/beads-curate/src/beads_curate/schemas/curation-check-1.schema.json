@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "curation-check/1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "verdict", "reason", "duplicate_of", "findings", "inventory"],
+  "$defs": {
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["store", "key"],
+      "properties": {
+        "store": {"type": "string", "minLength": 1},
+        "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "target", "score", "detail"],
+      "properties": {
+        "kind": {
+          "enum": [
+            "exact_url_duplicate",
+            "exact_content_duplicate",
+            "near_duplicate",
+            "suggested_relates_to",
+            "suggested_parent",
+            "missing_sections"
+          ]
+        },
+        "target": {"anyOf": [{"$ref": "#/$defs/target"}, {"type": "null"}]},
+        "score": {"type": ["number", "null"]},
+        "detail": {"type": "string"}
+      }
+    }
+  },
+  "properties": {
+    "schema": {"const": "curation-check/1"},
+    "verdict": {"enum": ["create", "append_to_existing", "review", "unavailable"]},
+    "reason": {"type": ["string", "null"]},
+    "duplicate_of": {"anyOf": [{"$ref": "#/$defs/target"}, {"type": "null"}]},
+    "findings": {"type": "array", "items": {"$ref": "#/$defs/finding"}},
+    "inventory": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["store", "checked_at", "complete"],
+      "properties": {
+        "store": {"type": "string"},
+        "checked_at": {"type": ["string", "null"]},
+        "complete": {"type": "boolean"}
+      }
+    }
+  }
+}

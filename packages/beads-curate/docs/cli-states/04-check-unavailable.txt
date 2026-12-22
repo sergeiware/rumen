@@ -1,0 +1,16 @@
+$ python -m beads_curate check --json --item $SCRATCH/item-unavailable.json --beads-dir $SCRATCH
+exit code: 5
+--- stdout
+{
+  "schema": "curation-check/1",
+  "verdict": "unavailable",
+  "reason": "inventory unavailable: selected directory has no Beads store",
+  "duplicate_of": null,
+  "findings": [],
+  "inventory": {
+    "store": "beads",
+    "checked_at": null,
+    "complete": false
+  }
+}
+--- stderr

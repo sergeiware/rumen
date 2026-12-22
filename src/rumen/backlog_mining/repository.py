@@ -234,6 +234,16 @@ class CandidateRepository:
             replacement_candidate_id=replacement_candidate_id,
             merge_target_candidate_id=merge_target_candidate_id,
         )
+        if payload is not None and "release_priority" in payload:
+            priority = payload["release_priority"]
+            if action != "accept" or type(priority) is not int or priority not in range(5):
+                raise CandidateRepositoryError(
+                    "release_priority requires accept and a Beads priority"
+                )
+            updates[candidate.id]["content_snapshot"] = {
+                **candidate.content_snapshot,
+                "release_priority": priority,
+            }
         postimage = self._updated_image(preimage, updates)
         abandoned = self._abandon_redo_future(candidate.fingerprint)
         self._apply_image(postimage)
@@ -539,9 +549,6 @@ class CandidateRepository:
         return result
 
     def _apply_image(self, image: Mapping[str, Mapping[str, Any]]) -> None:
-        # Partial unique indexes are checked per UPDATE on SQLite/Postgres.  Release
-        # the old active holder before activating its replacement in the same
-        # transaction so a valid whole-family transfer never transiently violates it.
         current = {candidate.id: candidate for candidate in self._family_for_image(image)}
         for candidate_id, values in image.items():
             candidate = current[int(candidate_id)]
@@ -802,9 +809,9 @@ class CandidateTaskLinkRepository:
     ) -> BacklogCandidatePromotion:
         """Return a durable pending operation, acquiring its candidate lease once."""
         existing = self.session.scalar(
-            select(BacklogCandidatePromotion).where(
-                BacklogCandidatePromotion.operation_id == operation_id
-            )
+            select(BacklogCandidatePromotion)
+            .where(BacklogCandidatePromotion.operation_id == operation_id)
+            .execution_options(populate_existing=True)
         )
         if existing is not None:
             if (
@@ -835,9 +842,6 @@ class CandidateTaskLinkRepository:
                 existing.lease_expires_at = now + timedelta(seconds=lease_seconds)
                 self.session.commit()
             return existing
-        # The candidate row is the serialization anchor: PostgreSQL locks it for
-        # the pending-operation check below (SQLite retains its single-writer
-        # semantics in local/test deployments).
         candidate = self.session.scalar(
             select(BacklogCandidate).where(BacklogCandidate.id == candidate_id).with_for_update()
         )

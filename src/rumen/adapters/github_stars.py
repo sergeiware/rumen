@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
-import os
+import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from rumen.adapters.base import RawItem
-from rumen.net_safety import open_public_request
+from rumen.adapters.github_auth import resolve_github_token
+from rumen.adapters.http_retry import read_public_text
 
 Fetcher = Callable[[urllib.request.Request], str]
 
@@ -79,8 +80,7 @@ class GitHubStarsFetchError(RuntimeError):
 
 
 def _http_get(request: urllib.request.Request) -> str:
-    with open_public_request(request, timeout=30) as response:
-        return response.read().decode("utf-8")
+    return read_public_text(request)
 
 
 def _parse_datetime(value: object, field: str) -> datetime:
@@ -112,11 +112,7 @@ class GitHubStarredAdapter:
         return f"{_STARS_URL}?{query}"
 
     def fetch_new(self, since: datetime | None) -> list[RawItem]:
-        token = os.environ.get(self.token_env)
-        if not token:
-            raise GitHubStarsFetchError(
-                f"GitHub token environment variable {self.token_env!r} is unset"
-            )
+        token = resolve_github_token(self.token_env, error_type=GitHubStarsFetchError)
 
         items: list[RawItem] = []
         seen: set[str] = set()
@@ -145,8 +141,8 @@ class GitHubStarredAdapter:
         )
         try:
             payload = json.loads(self._fetcher(request))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            raise GitHubStarsFetchError("GitHub starred repositories request failed") from exc
+        except (OSError, ValueError):
+            raise GitHubStarsFetchError("GitHub starred repositories request failed") from None
         if not isinstance(payload, list):
             raise GitHubStarsFetchError("GitHub starred repositories response is not a list")
         return payload
@@ -222,11 +218,7 @@ class GitHubStarredListAdapter:
         return f"github_stars_list:{self.list_name}"
 
     def fetch_new(self, since: datetime | None) -> list[RawItem]:
-        token = os.environ.get(self.token_env)
-        if not token:
-            raise GitHubStarsFetchError(
-                f"GitHub token environment variable {self.token_env!r} is unset"
-            )
+        token = resolve_github_token(self.token_env, error_type=GitHubStarsFetchError)
 
         list_id = self._find_list_id(token)
         cursor: str | None = None
@@ -235,12 +227,7 @@ class GitHubStarredListAdapter:
         while True:
             entries, has_next_page, end_cursor = self._fetch_list_page(token, list_id, cursor)
             for entry in entries:
-                pushed_at, item = self._map_entry(entry)
-                # List membership has no timestamp. ``pushedAt`` is repository activity, not the
-                # time the repository was added to this list, so this cutoff is lossy/best-effort.
-                # Downstream (source, source_id) deduplication prevents repeated ingestion.
-                if since is not None and pushed_at <= since:
-                    continue
+                _, item = self._map_entry(entry)
                 if item.source_id not in seen:
                     seen.add(item.source_id)
                     items.append(item)
@@ -300,8 +287,12 @@ class GitHubStarredListAdapter:
         )
         try:
             response = json.loads(self._fetcher(request))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            raise GitHubStarsFetchError("GitHub Stars List request failed") from exc
+        except urllib.error.HTTPError as exc:
+            raise GitHubStarsFetchError(
+                f"GitHub Stars List request failed: HTTP {exc.code}"
+            ) from None
+        except (OSError, ValueError):
+            raise GitHubStarsFetchError("GitHub Stars List request failed") from None
         if not isinstance(response, dict) or response.get("errors"):
             raise GitHubStarsFetchError("GitHub Stars List request failed")
         payload = response.get("data")

@@ -8,23 +8,23 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from rumen.embeddings import decode_embedding, encode_embedding
-from rumen.models import (
-    Digest,
-    FeedFeedback,
-    FeedItem,
-    InterestProfileRow,
-    TopicEntity,
+from rumen.sources_api.client import search_items as search_items
+from rumen.storage import (
+    CurationStore,
+    FeedItemRow,
+    FeedStatus,
+    RatingReceipt,
+    SqlAlchemyCurationStore,
 )
-from rumen.ranking.interest_profile import load_or_seed_profile
-from rumen.taxonomy.corrections import record_classification_review
-from rumen.views import filter_items
 
 
-def _item_dict(item: FeedItem) -> dict:
+def _feed_store(store: CurationStore | Session) -> CurationStore:
+    return SqlAlchemyCurationStore(store) if isinstance(store, Session) else store
+
+
+def _item_dict(item: FeedItemRow) -> dict:
     return {
         "id": item.id,
         "source": item.source,
@@ -36,11 +36,9 @@ def _item_dict(item: FeedItem) -> dict:
     }
 
 
-def get_feed_digest(session: Session) -> dict | None:
+def get_feed_digest(session: CurationStore | Session) -> dict | None:
     """Return the latest digest's structured content, or ``None`` if none exists."""
-    digest = session.scalars(
-        select(Digest).order_by(Digest.generated_at.desc(), Digest.id.desc()).limit(1)
-    ).first()
+    digest = _feed_store(session).latest_digest()
     if digest is None:
         return None
     return {
@@ -53,7 +51,7 @@ def get_feed_digest(session: Session) -> dict | None:
 
 
 def get_feed_items(
-    session: Session,
+    session: CurationStore | Session,
     *,
     view: str | None = None,
     category: str | None = None,
@@ -62,32 +60,26 @@ def get_feed_items(
     limit: int | None = None,
 ) -> list[dict]:
     """Return items for a named view or ad-hoc filter (presentation-layer)."""
-    items = filter_items(
-        session, view_name=view, category=category, source=source, since=since, limit=limit
+    page = _feed_store(session).feed_items(
+        view_name=view, category=category, source=source, since=since, limit=limit
     )
-    return [_item_dict(i) for i in items]
+    return [_item_dict(item) for item in page.items]
 
 
-def rate_feed_entity(session: Session, entity_id: int, rating: int) -> dict:
+def get_feed_status(session: CurationStore | Session) -> FeedStatus:
+    """Return recent ingestion and maintenance runs, plus stale saved-view filters."""
+    return _feed_store(session).feed_status()
+
+
+def rate_feed_entity(
+    session: CurationStore | Session, entity_id: int, rating: int
+) -> RatingReceipt:
     """Record a ``-1/0/1`` rating on a topic entity (feeds the D-2 profile update)."""
-    if rating not in (-1, 0, 1):
-        raise ValueError("rating must be -1, 0, or 1")
-    entity = session.get(TopicEntity, entity_id)
-    if entity is None:
-        raise ValueError(f"no such topic entity: {entity_id}")
-
-    profile = load_or_seed_profile(session)
-    session.add(FeedFeedback(topic_entity_id=entity_id, rating=rating))
-    if entity.embedding is not None:
-        profile.update(decode_embedding(entity.embedding), rating)
-        profile_row = session.scalars(select(InterestProfileRow)).one()
-        profile_row.centroid = encode_embedding(profile.centroid)
-    session.commit()
-    return {"topic_entity_id": entity_id, "rating": rating}
+    return _feed_store(session).rate_feed_entity(entity_id, rating)
 
 
 def correct_item_classification(
-    session: Session,
+    session: CurationStore | Session,
     *,
     item_table: str,
     item_id: int,
@@ -100,9 +92,8 @@ def correct_item_classification(
     route: str | None = None,
 ) -> dict:
     """Accept one complete human item/facet review from the MCP surface."""
-    try:
-        correction = record_classification_review(
-            session,
+    return dict(
+        _feed_store(session).record_classification_review(
             item_table=item_table,
             item_id=item_id,
             facet=facet,
@@ -114,15 +105,4 @@ def correct_item_classification(
             out_of_scope=out_of_scope,
             route=route,
         )
-        session.commit()
-    except Exception:
-        session.rollback()
-        raise
-    return {
-        "id": correction.id,
-        "item_table": correction.item_table,
-        "item_id": correction.item_id,
-        "facet": correction.facet,
-        "action": correction.action,
-        "status": correction.status,
-    }
+    )

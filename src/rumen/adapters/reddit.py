@@ -53,17 +53,19 @@ class RedditSavedAdapter:
         db_path: str,
         *,
         table: str = "reddit_saved_items",
+        source: str = "reddit_saved",
         staleness_threshold: timedelta = timedelta(hours=48),
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.db_path = db_path
         self.table = table
+        self._source = source
         self.staleness_threshold = staleness_threshold
         self._now_fn = now_fn or (lambda: datetime.now(UTC))
         self.last_staleness_warning: str | None = None
 
     def source_name(self) -> str:
-        return "reddit_saved"
+        return self._source
 
     @property
     def _table_safe(self) -> str:

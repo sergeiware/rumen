@@ -65,7 +65,6 @@ class ChromeBookmarksAdapter:
                     yield from self._walk(node)
                     return
 
-        # A configured scope that is absent is a configuration error, unlike a malformed bookmark.
         raise ChromeBookmarksError(f"configured folder {self.folder_name!r} was not found")
 
     def _load_roots(self) -> dict:

@@ -185,8 +185,6 @@ def test_review_when_later_review_arrives_then_supersedes_prior_event_without_de
 def test_migration_when_existing_human_rows_then_backfills_events_without_changing_projection(
     migrated_engine,
 ) -> None:
-    # Downgrade only T-24, seed a real legacy human projection, then upgrade through its
-    # data migration.  ``migrated_engine`` exercises both SQLite and real Postgres.
     with migrated_engine.begin() as connection:
         command.downgrade(migrate._config(connection), "0008")
         connection.execute(

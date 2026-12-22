@@ -1,12 +1,12 @@
 from datetime import UTC, datetime, timedelta
 
 import pytest
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import Session
 
 from rumen.adapters.base import RawItem, SourceChange
 from rumen.ingest import run_ingestion
-from rumen.models import Base, FeedItem
+from rumen.models import Base, FeedItem, FeedRun
 
 
 class _Changes:
@@ -58,3 +58,61 @@ def test_changes_when_upsert_edit_tombstone_restore_then_converges_on_one_active
         and row.source_revision_digest == "three"
     )
     assert change_session.query(FeedItem).count() == 1
+
+
+def test_given_interrupted_source_batch_when_restarted_then_last_complete_cursor_is_used(
+    change_session,
+) -> None:
+    start = datetime(2026, 9, 1, tzinfo=UTC)
+    first, second = start + timedelta(seconds=1), start + timedelta(seconds=2)
+    run_ingestion(change_session, _Changes([_change("upsert", start, "one")]))
+    changes = [
+        _change("upsert", first, "two", "Edited"),
+        _change("tombstone", second, "two"),
+    ]
+    committed = interrupted = False
+    engine = change_session.get_bind()
+
+    def interrupt_next_db_operation(*_args):
+        nonlocal interrupted
+        if committed and not interrupted:
+            interrupted = True
+            raise RuntimeError("interrupted after first commit")
+
+    def record_commit(_conn):
+        nonlocal committed
+        committed = True
+
+    event.listen(engine, "commit", record_commit)
+    event.listen(engine, "before_cursor_execute", interrupt_next_db_operation)
+    try:
+        failed = run_ingestion(change_session, _Changes(changes), commit_batch_size=1)
+    finally:
+        event.remove(engine, "before_cursor_execute", interrupt_next_db_operation)
+        event.remove(engine, "commit", record_commit)
+    assert failed.status == "failed"
+    assert failed.error_message == "interrupted after first commit"
+    assert failed.high_water_mark is None
+
+    with Session(engine) as restarted:
+        partial = restarted.scalar(select(FeedItem))
+        assert partial.title == "Edited"
+        assert partial.source_deleted_at is None
+        completed_watermarks = restarted.scalars(
+            select(FeedRun.high_water_mark).where(FeedRun.status == "completed")
+        ).all()
+        assert completed_watermarks == [start.isoformat()]
+
+        seen = []
+
+        class RecordingChanges(_Changes):
+            def fetch_changes(self, since):
+                seen.append(since)
+                return super().fetch_changes(since)
+
+        run = run_ingestion(restarted, RecordingChanges(changes), commit_batch_size=1)
+        assert seen == [start]
+        assert run.status == "completed"
+        assert run.high_water_mark == second.isoformat()
+        assert restarted.scalar(select(FeedItem)).id == partial.id
+        assert partial.status == "deleted"

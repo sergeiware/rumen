@@ -1,0 +1,6 @@
+{% if error %}
+<p>{{ error }}</p>
+{% else %}
+{% if row_template %}{% include row_template %}{% endif %}
+<div id="management-error" hx-swap-oob="innerHTML"></div>
+{% endif %}

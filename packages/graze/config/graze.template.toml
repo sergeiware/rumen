@@ -1,0 +1,105 @@
+[run]
+max_duration_seconds = 1800
+max_total_items = 200
+dry_run = true
+db_path = "~/.local/share/graze/graze.db"
+diagnostics_dir = "~/.local/state/graze/diagnostics"
+ui_map_path = "~/.local/state/graze/ui_map.json"
+
+[pacing]
+read_delay_mean_s = 5.0
+read_delay_sigma = 0.45
+write_delay_mean_s = 25.0
+write_delay_sigma = 0.35
+pause_every_n = 8
+pause_range_s = [25.0, 70.0]
+daily_read_budget = 250
+daily_follow_budget = 15
+daily_bookmark_budget = 40
+soft_throttle_remaining_ratio = 0.15
+
+[convergence]
+min_novelty_rate = 0.10
+novelty_window = 2
+max_consecutive_seen = 12
+max_depth = 2
+
+[[profiles]]
+id = "account_a"
+source = "twitter"
+cdp_port = 9222
+user_data_dir = "~/.local/share/graze/chrome-profiles/account_a"
+enabled = false
+
+[[patterns]]
+name = "daily_breadth"
+kind = "breadth"
+source = "twitter"
+weight = 0.45
+max_depth = 1
+max_items = 80
+enabled = true
+
+[[patterns]]
+name = "thread_and_repo_depth"
+kind = "depth"
+source = "twitter"
+weight = 0.35
+max_depth = 2
+max_items = 60
+enabled = true
+
+[[patterns]]
+name = "profile_mining"
+kind = "profile"
+source = "twitter"
+weight = 0.20
+max_depth = 1
+max_items = 40
+enabled = true
+
+[[patterns]]
+name = "news_sweep"
+kind = "breadth"
+source = "google_news"
+weight = 0.25
+max_depth = 1
+max_items = 40
+enabled = true
+
+[[patterns]]
+name = "hacker_news_sweep"
+kind = "breadth"
+source = "hacker_news"
+weight = 0.25
+max_depth = 1
+max_items = 40
+enabled = true
+
+[topics]
+static_topics = ["AI agents", "distributed systems", "open source developer tools"]
+rumen_sources_socket = ""
+memory_paths = []
+discover_new_topics = true
+max_topics_per_run = 12
+
+[actions]
+allow_follow = false
+allow_bookmark = false
+allow_chrome_bookmark = true
+chrome_export_path = "~/.local/share/graze/exports/chrome_bookmarks.html"
+min_score_to_bookmark = 0.72
+min_score_to_follow = 0.85
+
+[sinks]
+rumen_enabled = true
+email_enabled = false
+substack_draft_dir = "~/.local/share/graze/digests/substack"
+email_digest_dir = "~/.local/share/graze/digests/email"
+web_digest_enabled = true
+
+[triage]
+bulk_provider = "heuristic"
+ollama_model = "llama3.2"
+ollama_base_url = "http://127.0.0.1:11434"
+frontier_triage_enabled = false

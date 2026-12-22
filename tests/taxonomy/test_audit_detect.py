@@ -63,7 +63,6 @@ def _assignment(session, concept_id: int, item_id: int) -> None:
 def test_audit_when_middle_llm_proposal_is_malformed_then_logs_and_continues(
     caplog, session
 ) -> None:
-    # Migrations seed the legacy topic spine; keep this fixture's issue count isolated.
     session.execute(update(SkosConcept).values(status="deprecated"))
     session.add_all(
         [

@@ -69,8 +69,6 @@ def upgrade() -> None:
             {
                 "legacy_label": label,
                 "concept_id": target.id,
-                # The documented partial seed maps directly to spine roots.  Keeping
-                # this column makes the backfill explicit about category derivation.
                 "top_level_concept_id": target.id,
             }
             for label, target in LEGACY_CATEGORY_CROSSWALK.items()
@@ -179,8 +177,6 @@ def _backfill_table(
             )
             updates.append({"row_id": row.id, "category": top_level_label})
 
-        # _commit_migration_batch() always invokes write_batch() synchronously, before
-        # assignments/updates could ever be rebound by a later loop iteration.
         def write_batch() -> None:
             if assignments:  # noqa: B023
                 bind.execute(_item_concepts.insert(), assignments)  # noqa: B023

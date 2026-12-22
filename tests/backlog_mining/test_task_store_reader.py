@@ -4,9 +4,42 @@ from __future__ import annotations
 
 import json
 import subprocess
+from pathlib import Path
 
 from rumen.backlog_mining.task_store import BeadsTaskStoreReader, TaskInventory
 from rumen.models import BacklogCandidate
+
+
+def test_reader_when_store_is_selected_then_reads_only_that_directory(
+    tmp_path: Path, monkeypatch
+) -> None:
+    stores = [tmp_path / "first", tmp_path / "second"]
+    for store in stores:
+        store.mkdir()
+        (store / ".beads").mkdir()
+        (store / "tasks.json").write_text(
+            json.dumps([{"id": store.name, "title": store.name, "status": "open"}])
+        )
+    executable = tmp_path / "bd"
+    executable.write_text(
+        '#!/usr/bin/env python3\nimport os, pathlib\nprint(pathlib.Path(os.getenv("BEADS_DB", "tasks.json")).read_text())\n'
+    )
+    executable.chmod(0o755)
+    monkeypatch.setenv("BEADS_DB", str(stores[1] / "tasks.json"))
+    inventories = [
+        BeadsTaskStoreReader("beads", str(executable), directory=store).list_inventory()
+        for store in stores
+    ]
+    assert all(inventory.available for inventory in inventories)
+    assert [{item.external_task_key for item in inventory.items} for inventory in inventories] == [
+        {"first"},
+        {"second"},
+    ]
+
+
+def test_reader_when_selected_directory_has_no_store_then_fails_closed(tmp_path: Path) -> None:
+    inventory = BeadsTaskStoreReader("beads", directory=tmp_path).list_inventory()
+    assert not inventory.available
 
 
 def test_beads_reader_when_all_statuses_are_unlimited_then_normalizes_without_write_commands(
@@ -51,8 +84,6 @@ def test_beads_reader_when_inventory_is_incomplete_then_returns_unavailable_and_
     inventory = BeadsTaskStoreReader("rumen").list_inventory()
     assert not inventory.available
     assert inventory.unavailable_reason
-    # Mining must gate candidate creation on this result.  Phase 1 exposes the
-    # fail-closed result rather than silently turning an incomplete list into a draft.
     assert session.query(BacklogCandidate).count() == 0
 
 

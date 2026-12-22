@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from rumen.backlog_mining.repository import CandidateRepository
@@ -137,6 +139,38 @@ def test_backlog_cli_when_show_or_invalid_review_then_renders_sections_or_return
     assert candidate.state == "draft"
 
 
+def test_given_draft_and_accepted_candidates_when_listing_then_cli_preserves_json(capsys, session):
+    draft = _candidate(session)
+    approved = CandidateRepository(session).create_candidate(
+        fingerprint="approved-family",
+        source_snapshot={"source_claims": [{"url": "https://example.test/approved"}]},
+        content_snapshot={"title": "Approved draft"},
+        assessment={},
+        configuration_snapshot={},
+    )
+    approved.state = "accepted"
+    expected = [
+        {"id": draft.id, "fingerprint": "review-family", "state": "draft"},
+        {
+            "id": approved.id,
+            "fingerprint": "approved-family",
+            "state": "accepted",
+            "draft": {
+                "title": "Approved draft",
+                "body": (
+                    'Approved draft\n\n## Candidate draft\n\n{\n  "title": "Approved draft"\n}'
+                    "\n\n## Assessment\n\n{}\n\n## Evidence links\n\n- https://example.test/approved"
+                ),
+                "evidence_links": ["https://example.test/approved"],
+            },
+        },
+    ]
+    assert run(["backlog", "list"], session) == 0
+    assert capsys.readouterr().out == json.dumps(expected, indent=2) + "\n"
+    assert run(["backlog", "list", "--state", "accepted"], session) == 0
+    assert capsys.readouterr().out == json.dumps(expected[1:], indent=2) + "\n"
+
+
 @pytest.mark.parametrize(
     ("state", "valid_payload", "message"),
     [
@@ -164,4 +198,5 @@ def test_render_candidate_when_approved_then_returns_title_body_and_evidence_lin
 
     assert draft.title == "Review this proposal"
     assert "Review this proposal" in draft.body
+    assert "https://example.test/source" in draft.body
     assert draft.evidence_links == ("https://example.test/source",)

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, TypedDict
 
 from rdflib import Graph, URIRef
 from rdflib.namespace import DCTERMS, RDF, SKOS
@@ -63,17 +63,43 @@ class MaterializationResult:
     relations_written: int
 
 
+class TaxonomyConceptRow(TypedDict):
+    id: int
+    facet: str
+    pref_label: str
+    notation: str | None
+    scheme: str
+    scheme_version: str | None
+    source_uri: str
+    status: str
+
+
+class TaxonomyRelationRow(TypedDict):
+    source_concept_id: int
+    target_concept_id: int
+    relation_type: str
+
+
 def materialize_scheme(session: Session, graph: Graph) -> MaterializationResult:
-    """Load a validated RDF graph into the SKOS runtime tables.
+    from rumen.storage import SqlAlchemyCurationStore
 
-    Validation completes before the first database statement, which makes invalid source graphs
-    fail closed.  Existing rows are inspected before insert so an unchanged source is a true
-    no-op on both SQLite and Postgres without dialect-specific upsert syntax.
-    """
+    concepts, relations = materialization_rows(graph)
+    return SqlAlchemyCurationStore(session).materialize_taxonomy(concepts, relations)
+
+
+def materialization_rows(
+    graph: Graph,
+) -> tuple[list[TaxonomyConceptRow], list[TaxonomyRelationRow]]:
     ensure_valid(graph)
-    concept_rows, uri_ids = _concept_rows(graph)
-    relation_rows = _relation_rows(graph, uri_ids)
+    concepts, uri_ids = _concept_rows(graph)
+    return concepts, _relation_rows(graph, uri_ids)
 
+
+def _materialize_rows(
+    session: Session,
+    concept_rows: list[TaxonomyConceptRow],
+    relation_rows: list[TaxonomyRelationRow],
+) -> MaterializationResult:
     existing_concept_ids = set(session.execute(select(_concepts.c.id)).scalars())
     new_concepts = [row for row in concept_rows if row["id"] not in existing_concept_ids]
 
@@ -94,8 +120,6 @@ def materialize_scheme(session: Session, graph: Graph) -> MaterializationResult:
         not in existing_relations
     ]
 
-    # A savepoint ensures any unexpected write failure rolls back this materialization only,
-    # while callers retain their surrounding session transaction.
     with session.begin_nested():
         if new_concepts:
             session.execute(_concepts.insert(), new_concepts)
@@ -104,7 +128,7 @@ def materialize_scheme(session: Session, graph: Graph) -> MaterializationResult:
     return MaterializationResult(len(new_concepts), len(new_relations))
 
 
-def _concept_rows(graph: Graph) -> tuple[list[dict[str, Any]], dict[URIRef, int]]:
+def _concept_rows(graph: Graph) -> tuple[list[TaxonomyConceptRow], dict[URIRef, int]]:
     concepts = sorted(set(graph.subjects(RDF.type, SKOS.Concept)), key=str)
     uri_ids: dict[URIRef, int] = {}
     for concept in concepts:
@@ -115,7 +139,7 @@ def _concept_rows(graph: Graph) -> tuple[list[dict[str, Any]], dict[URIRef, int]
             raise ValueError("stable materialization id collision; choose distinct concept URIs")
         uri_ids[concept] = concept_id
 
-    rows = []
+    rows: list[TaxonomyConceptRow] = []
     for concept in concepts:
         scheme = _one(graph.objects(concept, SKOS.inScheme), "inScheme", concept)
         label = _one(graph.objects(concept, SKOS.prefLabel), "prefLabel", concept)
@@ -135,8 +159,8 @@ def _concept_rows(graph: Graph) -> tuple[list[dict[str, Any]], dict[URIRef, int]
     return rows, uri_ids
 
 
-def _relation_rows(graph: Graph, uri_ids: dict[URIRef, int]) -> list[dict[str, Any]]:
-    rows = []
+def _relation_rows(graph: Graph, uri_ids: dict[URIRef, int]) -> list[TaxonomyRelationRow]:
+    rows: list[TaxonomyRelationRow] = []
     for predicate, relation_type in _RELATION_TYPES.items():
         for source, target in graph.subject_objects(predicate):
             if source not in uri_ids or target not in uri_ids:
@@ -151,9 +175,6 @@ def _relation_rows(graph: Graph, uri_ids: dict[URIRef, int]) -> list[dict[str, A
     return rows
 
 
-# Re-exported for existing callers (`from rumen.taxonomy.materialize import
-# stable_concept_id`); the implementation lives in ``concept_id`` so the migration-time legacy
-# crosswalk can use it without importing rdflib.
 stable_concept_id = _stable_concept_id
 
 

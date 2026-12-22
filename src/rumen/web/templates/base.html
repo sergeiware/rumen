@@ -1,0 +1,45 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %} · Rumen</title>
+  {% block head %}{% endblock %}
+  <script src="{{ url_for('static', path='htmx-2.0.10.min.js').path }}" defer></script>
+  <style>
+    body { margin: 0; color: #182626; background: #f7f8f5; font: 1rem/1.5 system-ui, sans-serif; }
+    header, main { max-width: 64rem; margin: auto; padding: 1rem; }
+    header { border-bottom: 1px solid #ccd5ce; color: #1e5d47; font-weight: 700; }
+    nav { display: inline-flex; flex-wrap: wrap; gap: .5rem 1rem; margin-inline-start: 1rem; }
+    nav a { color: inherit; }
+    h1 { margin: 0; }
+    section { margin-top: 1.5rem; }
+    h2 { margin-bottom: .5rem; font-size: 1.15rem; }
+    .table-scroll { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; background: white; }
+    th, td { padding: .55rem .75rem; border-bottom: 1px solid #ccd5ce; text-align: left; }
+    .filters { display: flex; flex-wrap: wrap; gap: .75rem; align-items: end; margin-block: 1rem; }
+    .filters label { display: grid; gap: .25rem; }
+    .view-tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin: 1rem 0; border-bottom: 1px solid #ccd5ce; }
+    .view-tabs a { padding: .35rem .75rem; text-decoration: none; }
+    .view-tabs a[aria-current] { background: white; border-bottom: 2px solid #1e5d47; font-weight: 700; }
+    details { background: white; border-bottom: 1px solid #ccd5ce; padding: .75rem; }
+    summary { cursor: pointer; font-weight: 700; }
+  </style>
+</head>
+<body>
+  <header>
+    Rumen
+    <nav aria-label="Main">
+      <a href="{{ url_for('run_status').path }}">Run status</a>
+      <a href="{{ url_for('items_page').path }}">Items</a>
+      <a href="{{ url_for('views_page').path }}">Saved views</a>
+      <a href="{{ url_for('manage_views').path }}">Manage views</a>
+      <a href="{{ url_for('keywords_page').path }}">Keywords</a>
+      <a href="{{ url_for('digest_page').path }}">Digest</a>
+      <a href="{{ url_for('backlog_page').path }}">Backlog</a>
+    </nav>
+  </header>
+  <main>{% block content %}{% endblock %}</main>
+</body>
+</html>

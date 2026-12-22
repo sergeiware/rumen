@@ -47,8 +47,8 @@ def test_surface_only_low_confidence_unreviewed_drops(session) -> None:
 
     surfaced = surface_low_confidence_drops(session, max_confidence=0.5)
     ids = {d.source_id for d in surfaced}
-    assert "lo" in ids  # low-confidence drop surfaced
-    assert "hi" not in ids  # high-confidence drop excluded
+    assert "lo" in ids
+    assert "hi" not in ids
 
 
 def test_out_of_scope_classification_is_logged_not_hard_deleted(session) -> None:
@@ -73,11 +73,9 @@ def test_out_of_scope_classification_is_logged_not_hard_deleted(session) -> None
     )()
     counts = classify_pending(session, llm_command=llm, out_of_scope=frozenset({"gambling"}))
     assert counts["dropped"] == 1
-    # The feed_item is NOT hard-deleted — it still exists, now classified.
     item = session.query(FeedItem).filter_by(source_id="g1").one()
     assert item.category == "gambling"
     assert item.status == "dropped"
-    # And a dropped_items audit row was written.
     assert session.query(DroppedItem).filter_by(source_id="g1").count() == 1
 
     counts = group_pending(session, embed=False)
@@ -154,7 +152,6 @@ def test_given_human_review_routes_an_out_of_scope_item_then_it_matches_live_cas
 
 
 def test_log_drop_accepts_feeditem_like_namespace(session) -> None:
-    # log_drop works from any (source, source_id, url, title) tuple, incl. a rescue re-create.
     fake = SimpleNamespace(source="hn", source_id="h1", url="u", title="t")
     log_drop(
         session,

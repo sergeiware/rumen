@@ -1,0 +1,12 @@
+<div id="saved-view-panel">
+  {% if views %}
+  <nav class="view-tabs" aria-label="Saved views" hx-target="#saved-view-panel" hx-swap="outerHTML">
+    {% for saved in views %}
+    {% set tab_url = url_for('views_page').path ~ '?' ~ ({'view': saved.name} | urlencode) %}
+    <a href="{{ tab_url }}" hx-get="{{ tab_url }}"{% if saved.name == view %} aria-current="page"{% endif %}>{{ saved.name }}</a>
+    {% endfor %}
+  </nav>
+  {% endif %}
+  {% if not view %}<h2>All items</h2>{% endif %}
+  {% include "item_list.html" %}
+</div>

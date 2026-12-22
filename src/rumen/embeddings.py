@@ -72,7 +72,7 @@ class SentenceTransformerProvider:
 
     def _ensure_model(self):
         if self._model is None:
-            from sentence_transformers import SentenceTransformer  # lazy, optional dep
+            from sentence_transformers import SentenceTransformer
 
             self._model = SentenceTransformer(self.model_name)
         return self._model
@@ -113,6 +113,39 @@ def get_default_provider() -> EmbeddingProvider:
 def set_default_provider(provider: EmbeddingProvider | None) -> None:
     global _default_provider
     _default_provider = provider
+
+
+def embedder_identity(provider: EmbeddingProvider) -> dict[str, str]:
+    """Name and version of an embedder, recorded in a bundle manifest.
+
+    Both providers emit 384-dim vectors, so the dimension guard cannot tell them apart; this
+    identity is what lets a bundle refuse to load under a different embedder."""
+    if isinstance(provider, SentenceTransformerProvider):
+        from importlib.metadata import version
+
+        return {
+            "name": provider.model_name,
+            "version": f"sentence-transformers {version('sentence-transformers')}",
+        }
+    if isinstance(provider, HashingEmbeddingProvider):
+        return {"name": "hashing-bow", "version": f"dim{provider.dim}"}
+    return {"name": type(provider).__name__, "version": "unknown"}
+
+
+def resolve_tier1_embedder(setting: str) -> EmbeddingProvider:
+    """Embedder for the tier-1 fit and bundle load only: ``default`` or ``minilm``."""
+    if setting == "default":
+        return get_default_provider()
+    if setting == "minilm":
+        import importlib.util
+
+        if importlib.util.find_spec("sentence_transformers") is None:
+            raise ValueError(
+                "tier1_embedder is 'minilm' but the sentence-transformers package is not "
+                "installed; run with `uv run --extra embeddings`"
+            )
+        return SentenceTransformerProvider()
+    raise ValueError(f"tier1_embedder must be 'default' or 'minilm', got {setting!r}")
 
 
 def encode_embedding(vector: np.ndarray) -> bytes:

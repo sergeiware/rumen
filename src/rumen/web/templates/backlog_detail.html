@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+{% block title %}Candidate {{ candidate.id }}{% endblock %}
+{% block head %}
+<style>pre { white-space: pre-wrap; overflow-wrap: anywhere; }</style>
+{% if backlog_writes %}
+<meta name="htmx-config" content='{"responseHandling":[{"code":"[23]..","swap":true},{"code":"422","swap":true,"error":true,"target":"#backlog-review-error","swapOverride":"innerHTML"},{"code":"[45]..","swap":false,"error":true}]}'>
+{% endif %}
+{% endblock %}
+{% block content %}
+<p><a href="{{ url_for('backlog_page').path }}">Back to backlog</a></p>
+<h1>Candidate {{ candidate.id }}</h1>
+<dl>
+  <dt>Fingerprint</dt><dd>{{ candidate.fingerprint }}</dd>
+  <dt>State</dt><dd>{{ candidate.state }}</dd>
+</dl>
+{% if backlog_writes %}
+<section aria-labelledby="review-heading"
+         hx-headers='js:{"Authorization": "Bearer " + document.getElementById("backlog-review-bearer").value}'>
+  <h2 id="review-heading">Record a disposition</h2>
+  <label>Bearer token <input id="backlog-review-bearer" type="password" autocomplete="off"></label>
+  <form method="post" hx-post="{{ url_for('backlog_review', identifier=candidate.id, step='preview').path }}"
+        hx-target="#backlog-review-result">
+    <p><label>Disposition
+      <select name="action" required>
+        <option value="">Choose a disposition</option>
+        {% for action in review_actions %}
+        <option value="{{ action }}">{{ action.replace('_', ' ') | capitalize }}</option>
+        {% endfor %}
+      </select>
+    </label></p>
+    <p><label>Rationale <textarea name="rationale" required></textarea></label></p>
+    <p><label><input type="checkbox" name="create_task" value="yes"> Create task</label></p>
+    <p><label><input type="checkbox" name="promote" value="yes"> Promote as a related task</label>
+      <label>Existing task <input name="existing_task" placeholder="store:key"></label>
+    </p>
+    <button type="submit">Preview review</button>
+  </form>
+  <div id="backlog-review-error" role="alert"></div>
+  <div id="backlog-review-result" aria-live="polite"></div>
+</section>
+{% endif %}
+{% for title, data in sections.items() %}
+<section>
+  <h2>{{ title }}</h2>
+  {% if data %}
+  <pre>{{ data }}</pre>
+  {% else %}
+  <p>None recorded.</p>
+  {% endif %}
+</section>
+{% endfor %}
+{% endblock %}

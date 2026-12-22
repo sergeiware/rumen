@@ -1,0 +1,28 @@
+{% set score, rating = feedback.get(item.topic_entity_id, (none, none)) %}
+{% set ratings = {1: 'Valuable', 0: 'Neutral', -1: 'Noise'} %}
+<tr id="item-{{ item.id }}">
+  <td>
+    {% if item.url.startswith(('https://', 'http://')) %}
+    <a href="{{ item.url }}">{{ item.title }}</a>
+    {% else %}
+    {{ item.title }}
+    {% endif %}
+  </td>
+  <td><time datetime="{{ item.published_at.isoformat() }}">{{ item.published_at.date() }}</time></td>
+  <td>{{ item.source }}</td>
+  <td>{{ item.category or '—' }}</td>
+  <td>{{ '%.3f' | format(score) if score is not none else '—' }}</td>
+  <td>
+    {% if item.topic_entity_id is not none %}
+    <div aria-live="polite">Rating: {{ ratings.get(rating, 'Unrated') }}</div>
+    <div hx-target="closest tr" hx-swap="outerHTML">
+      {% for value, label in ratings.items() %}
+      <button type="button" aria-pressed="{{ 'true' if value == rating else 'false' }}"
+              hx-post="{{ url_for('rate_item', item_id=item.id, rating=value).path }}">{{ label }}</button>
+      {% endfor %}
+    </div>
+    {% else %}
+    Ungrouped
+    {% endif %}
+  </td>
+</tr>

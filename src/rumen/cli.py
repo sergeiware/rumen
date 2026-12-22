@@ -10,7 +10,9 @@ import json
 import os
 import sys
 from collections.abc import Callable
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from importlib import import_module
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from sqlalchemy.orm import Session
@@ -19,13 +21,16 @@ from rumen.backlog_mining.notifications import NotificationChannel
 from rumen.mcp_tools import (
     get_feed_digest,
     get_feed_items,
-    rate_feed_entity,
+    get_feed_status,
 )
-from rumen.taxonomy.corrections import record_classification_review
-from rumen.views import UnknownViewError, stale_facet_concept_ids
+from rumen.sources_api import cli as sources_api_cli
+from rumen.storage import GRAPH_LIMITS, GRAPH_RELATIONSHIPS, SqlAlchemyCurationStore
+from rumen.views import UnknownViewError
 
 if TYPE_CHECKING:
     from rumen.config import PipelineConfig
+    from rumen.evidence_export import Scrubber
+    from rumen.storage import CurationStore, StoredDigest
 
 NotificationChannelResolver = Callable[[], tuple[NotificationChannel | None, BaseException | None]]
 
@@ -42,9 +47,27 @@ def _resolve_notification_channel(
         return None, exc
 
 
-def _build_parser() -> argparse.ArgumentParser:
+def _graph_bound(option: str) -> Callable[[str], int]:
+    maximum = GRAPH_LIMITS[option]
+
+    def parse(value: str) -> int:
+        number = int(value)
+        if not 1 <= number <= maximum:
+            raise argparse.ArgumentTypeError(f"{option} must be between 1 and {maximum}")
+        return number
+
+    return parse
+
+
+def _build_parser(
+    register: Callable[[argparse._SubParsersAction], None] | None = None,
+) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="rumen", description="rumen engine CLI")
     sub = parser.add_subparsers(dest="group", required=True)
+    web = sub.add_parser("web", help="serve the run-status page")
+    web.add_argument("--host", default="127.0.0.1")
+    web.add_argument("--port", type=int, default=8000)
+    web.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
     feed = sub.add_parser("feed", help="feed views + digest").add_subparsers(
         dest="command", required=True
     )
@@ -56,8 +79,46 @@ def _build_parser() -> argparse.ArgumentParser:
     items.add_argument("--since")
     items.add_argument("--limit", type=int)
 
+    related = sub.add_parser(
+        "related-items",
+        help="show related curated items and the evidence for each path",
+        description="Find an item ID with 'rumen feed items --limit 10'.",
+        epilog="Example for item 1: rumen related-items 1 --relationship links_to",
+    )
+    related.add_argument("item_id", type=int)
+    for option, default, description in (
+        ("hops", 3, "maximum path length"),
+        ("expansion", 10, "maximum edges per node"),
+        ("limit", 10, "maximum related items"),
+    ):
+        related.add_argument(
+            f"--{option}",
+            type=_graph_bound(option),
+            default=default,
+            metavar=f"1..{GRAPH_LIMITS[option]}",
+            help=f"{description} (default %(default)s)",
+        )
+    related.add_argument(
+        "--relationship",
+        choices=GRAPH_RELATIONSHIPS,
+        metavar="TYPE",
+        help="follow only this edge type (%(choices)s)",
+    )
+
     feed.add_parser("digest", help="show the latest digest (JSON)")
     feed.add_parser("status", help="ingestion run status")
+    health = feed.add_parser(
+        "health", help="per-source freshness verdict; exits 1 when any source is stale"
+    )
+    health.add_argument("--max-age-hours", type=float, default=36.0)
+    health.add_argument("--lookback-days", type=int, default=30)
+    health.add_argument(
+        "--digest-max-age-hours",
+        type=float,
+        default=None,
+        help="also fail when the newest digest is older than this (off by default)",
+    )
+    health.add_argument("--json", action="store_true")
 
     reddit = sub.add_parser("reddit", help="Reddit source operations").add_subparsers(
         dest="reddit_command", required=True
@@ -133,6 +194,21 @@ def _build_parser() -> argparse.ArgumentParser:
     review_candidate.add_argument("--approved-plan")
     review_candidate.add_argument("--confirm-plan")
     review_candidate.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
+    auto_review = backlog.add_parser(
+        "auto-review", help="triage drafts with the actionability judge"
+    )
+    auto_review.add_argument(
+        "--config",
+        default=os.environ.get("RUMEN_CONFIG"),
+        help="Rumen config file (defaults to RUMEN_CONFIG)",
+    )
+    release = backlog.add_parser("release", help="release approved drafts into one Beads store")
+    release.add_argument("--store-directory", type=Path, default=Path("."))
+    release.add_argument("--candidate", type=int)
+    release.add_argument("--existing-task", help="select a store:key for --candidate")
+    release.add_argument("--actor", help="accepting actor, required when applying")
+    release.add_argument("--rationale", help="acceptance rationale, required when applying")
+    release.add_argument("--dry-run", action="store_true", help="preview actions without filing")
     run_p.add_argument(
         "--local-polish",
         action="store_true",
@@ -146,9 +222,18 @@ def _build_parser() -> argparse.ArgumentParser:
     )
 
     dig_p = sub.add_parser("digest", help="synthesize the period digest")
-    dig_p.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
-    dig_p.add_argument("--period-start")
-    dig_p.add_argument("--period-end")
+    send_p = sub.add_parser("digest-send", help="email the stored digest for the period")
+    for period_parser in (dig_p, send_p):
+        period_parser.add_argument(
+            "--config",
+            default=os.environ.get("RUMEN_CONFIG"),
+            help="read configuration from this JSON file, defaulting to RUMEN_CONFIG",
+        )
+        period_parser.add_argument("--period-start", help="ISO 8601 period start")
+        period_parser.add_argument("--period-end", help="ISO 8601 period end")
+        period_parser.add_argument(
+            "--week-of", metavar="YYYY-MM-DD", help="use the week ending on this date's Monday UTC"
+        )
     dig_p.add_argument("--force", action="store_true")
     dig_p.add_argument(
         "--abstractive",
@@ -167,12 +252,50 @@ def _build_parser() -> argparse.ArgumentParser:
     fit_p.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
     fit_p.add_argument("--out", help="artifact path (overrides config classifier_path)")
     fit_p.add_argument("--holdout", type=float, default=0.2, help="held-out fraction (default 0.2)")
+    fit_p.add_argument("--facet", action="append", help="fit only this facet (repeatable)")
+    fit_p.add_argument(
+        "--seed-existing",
+        action="store_true",
+        help="train on the stored llm and rule labels as bootstrap:seed-llm and bootstrap:seed-rule",
+    )
+    fit_p.add_argument(
+        "--gold-file", help="JSONL of provisional gold:* labels; human rows still take precedence"
+    )
+    fit_p.add_argument(
+        "--teacher-file", help="JSONL written by `rumen teacher-pass`, used as bootstrap labels"
+    )
+    fit_p.add_argument(
+        "--model",
+        choices=("centroid", "head"),
+        default="centroid",
+        help="tier-1 model: per-concept centroids, or a linear head with a cross-validated threshold",
+    )
     fit_p.add_argument(
         "--target-precision",
         type=float,
         default=0.90,
         help="tau_class calibration target precision (default 0.90, per D-15)",
     )
+
+    teacher_p = sub.add_parser(
+        "teacher-pass", help="label a stratified item sample with the LLM teacher into a JSONL file"
+    )
+    teacher_p.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
+    teacher_p.add_argument("--facet", default="topic")
+    teacher_p.add_argument("--count", type=int, default=3000)
+    teacher_p.add_argument("--seed", type=int, default=0)
+    teacher_p.add_argument("--workers", type=int, default=4)
+    teacher_p.add_argument("--gold-file", help="provisional gold JSONL whose items are skipped")
+    teacher_p.add_argument("--out", required=True, help="JSONL to append teacher labels to")
+
+    sample_p = sub.add_parser(
+        "gold-sample", help="write a stratified item sample for provisional gold adjudication"
+    )
+    sample_p.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
+    sample_p.add_argument("--facet", default="topic")
+    sample_p.add_argument("--count", type=int, default=240)
+    sample_p.add_argument("--seed", type=int, default=0)
+    sample_p.add_argument("--out", required=True)
 
     audit_p = sub.add_parser(
         "taxonomy-audit", help="run the separate D-23 taxonomy self-healing maintenance audit"
@@ -183,6 +306,38 @@ def _build_parser() -> argparse.ArgumentParser:
         type=int,
         help="restore one audit revision by id instead of running a new audit",
     )
+    titles_p = sub.add_parser("titles-generate", help="pre-generate titles for ranked entities")
+    titles_p.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
+    evidence = sub.add_parser("export-evidence", help="export scrubbed feed evidence to JSONL")
+    evidence.add_argument("--out", type=Path, required=True, help="new JSONL output file")
+    evidence.add_argument("--config", default=os.environ.get("RUMEN_CONFIG"))
+    sources_api_cli.add_parser(sub)
+    from rumen.capture.cli import build_capture_parser
+
+    capture_p = build_capture_parser(
+        sub.add_parser(
+            "capture",
+            help="capture a link or note into curation and the task store",
+        )
+    )
+    capture_p.add_argument(
+        "--db-dsn",
+        default=os.environ.get("RUMEN_CAPTURE_DB_DSN") or os.environ.get("RUMEN_DB_DSN"),
+        help="Capture write database DSN",
+    )
+    capture_p.add_argument(
+        "--beads-dir",
+        type=Path,
+        default=Path.cwd(),
+        help="Path to the Beads repository directory",
+    )
+    capture_p.add_argument(
+        "--store-name",
+        default=None,
+        help="Expected Beads store name for duplicate target validation",
+    )
+    if register:
+        register(sub)
     return parser
 
 
@@ -194,41 +349,69 @@ def run(
 ) -> int:
     """Execute a CLI invocation against ``session``. Returns a process exit code."""
     args = _build_parser().parse_args(argv)
-    return _run_parsed(args, session, notification_channel_resolver=notification_channel_resolver)
+    return _run_parsed(
+        args,
+        SqlAlchemyCurationStore(session),
+        notification_channel_resolver=notification_channel_resolver,
+    )
 
 
 def _run_parsed(
     args: argparse.Namespace,
-    session: Session,
+    store: CurationStore,
     *,
     config: PipelineConfig | None = None,
     notification_channel_resolver: NotificationChannelResolver | None = None,
 ) -> int:
+    if args.group == "related-items":
+        result = store.related_items(
+            args.item_id,
+            hops=args.hops,
+            expansion=args.expansion,
+            limit=args.limit,
+            relationship=args.relationship,
+        )
+        if result is None:
+            print("error: item unavailable", file=sys.stderr)
+            return 1
+        print(json.dumps(result, indent=2))
+        return 0
     if args.group == "run":
         return _cmd_run(
             args,
-            session,
+            store,
             config=config,
             notification_channel_resolver=notification_channel_resolver,
         )
     if args.group == "digest":
-        return _cmd_digest(args, session)
+        return _cmd_digest(args, store)
+    if args.group == "digest-send":
+        return _cmd_digest_send(args, store)
     if args.group == "fit-classifier":
-        return _cmd_fit_classifier(args, session)
+        return _cmd_fit_classifier(args, store)
+    if args.group == "gold-sample":
+        return _cmd_gold_sample(args, store)
+    if args.group == "teacher-pass":
+        return _cmd_teacher_pass(args, store)
     if args.group == "taxonomy-audit":
-        return _cmd_taxonomy_audit(args, session)
+        return _cmd_taxonomy_audit(args, store)
+    if args.group == "titles-generate":
+        return _cmd_titles_generate(args, store, config=config)
     if args.group == "backlog":
         return _cmd_backlog(
-            args, session, notification_channel_resolver=notification_channel_resolver
+            args,
+            store,
+            config=config,
+            notification_channel_resolver=notification_channel_resolver,
         )
     if args.group == "reddit":
-        return _cmd_reddit(args, session)
+        return _cmd_reddit(args, store)
     if args.group == "classify":
-        return _cmd_classify(args, session)
+        return _cmd_classify(args, store)
     if args.command == "items":
         try:
             items = get_feed_items(
-                session,
+                store,
                 view=args.view,
                 category=args.category,
                 source=args.source,
@@ -241,38 +424,75 @@ def _run_parsed(
         print(json.dumps(items, indent=2))
         return 0
     if args.command == "digest":
-        digest = get_feed_digest(session)
+        digest = get_feed_digest(store)
         if digest is None:
             print("error: no digest available", file=sys.stderr)
             return 1
         print(json.dumps(digest, indent=2))
         return 0
     if args.command == "status":
-        from sqlalchemy import select
-
-        from rumen.models import FeedRun, FeedView, SourceMaintenanceRun
-
-        runs = session.scalars(select(FeedRun).order_by(FeedRun.started_at.desc()).limit(20))
-        for run_row in runs:
-            warn = f"  [{run_row.error_message}]" if run_row.error_message else ""
-            print(f"{run_row.source}\t{run_row.status}\thwm={run_row.high_water_mark}{warn}")
-        maintenance = session.scalars(
-            select(SourceMaintenanceRun).order_by(SourceMaintenanceRun.started_at.desc()).limit(20)
-        )
-        for row in maintenance:
+        status = get_feed_status(store)
+        for row in status["runs"]:
+            error = row["error_message"]
+            warn = f"  [{error}]" if error else ""
+            print(f"{row['source']}\t{row['status']}\thwm={row['high_water_mark']}{warn}")
+        for row in status["maintenance"]:
             print(
-                f"{row.source}\tmaintenance={row.status}\tchecked={row.items_checked}\tpurged={row.items_purged}"
+                f"{row['source']}\tmaintenance={row['status']}\t"
+                f"checked={row['items_checked']}\tpurged={row['items_purged']}"
             )
-        views = session.scalars(select(FeedView).order_by(FeedView.name))
-        for view_row in views:
-            stale_ids = sorted(stale_facet_concept_ids(session, view_row.filter_json))
-            if stale_ids:
-                warn = f"  [stale filter: concept ids {', '.join(map(str, stale_ids))}]"
-                print(f"view:{view_row.name}{warn}")
+        for view in status["stale_views"]:
+            stale_ids = ", ".join(map(str, view["concept_ids"]))
+            print(f"view:{view['name']}  [stale filter: concept ids {stale_ids}]")
         return 0
+    if args.command == "health":
+        from rumen.health import check_health
+
+        report = check_health(
+            store,
+            max_age_hours=args.max_age_hours,
+            lookback_days=args.lookback_days,
+            digest_max_age_hours=args.digest_max_age_hours,
+        )
+        if args.json:
+            print(
+                json.dumps(
+                    {
+                        "healthy": report.healthy,
+                        "sources": [
+                            {
+                                "source": s.source,
+                                "stale": s.stale,
+                                "last_status": s.last_status,
+                                "last_ok": s.last_ok.isoformat() if s.last_ok else None,
+                                "age_hours": None if s.age_hours is None else round(s.age_hours, 1),
+                            }
+                            for s in report.sources
+                        ],
+                        "digest_generated_at": (
+                            report.digest_generated_at.isoformat()
+                            if report.digest_generated_at
+                            else None
+                        ),
+                        "digest_stale": report.digest_stale,
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            for s in report.sources:
+                verdict = "STALE" if s.stale else "ok"
+                last_ok = s.last_ok.isoformat() if s.last_ok else "never"
+                age = "" if s.age_hours is None else f"\tage_h={s.age_hours:.1f}"
+                print(f"{s.source}\t{verdict}\tlast_ok={last_ok}{age}\tlast_run={s.last_status}")
+            digest_at = (
+                report.digest_generated_at.isoformat() if report.digest_generated_at else "never"
+            )
+            print(f"digest\t{'STALE' if report.digest_stale else 'ok'}\tgenerated={digest_at}")
+        return 0 if report.healthy else 1
     if args.command == "rate":
         try:
-            result = rate_feed_entity(session, args.entity_id, args.rating)
+            result = store.rate_feed_entity(args.entity_id, args.rating)
         except ValueError as exc:
             print(f"error: {exc}", file=sys.stderr)
             return 1
@@ -281,7 +501,7 @@ def _run_parsed(
     return 2
 
 
-def _cmd_reddit(args, session: Session) -> int:
+def _cmd_reddit(args, store: CurationStore) -> int:
     if args.reddit_command != "purge":
         return 2
     if not args.confirm:
@@ -303,12 +523,13 @@ def _cmd_reddit(args, session: Session) -> int:
     if maintainer is None:
         print("error: Reddit profile is not enabled in configuration", file=sys.stderr)
         return 1
-    removed = maintainer.terminate(session)
+    with store.maintenance() as maintenance:
+        removed = maintenance.terminate_reddit_source(source)
     print(json.dumps({"source": source, "items_purged": removed}))
     return 0
 
 
-def _cmd_classify(args, session: Session) -> int:
+def _cmd_classify(args, store: CurationStore) -> int:
     if args.classify_command == "metrics":
         if not args.config:
             print(
@@ -316,7 +537,6 @@ def _cmd_classify(args, session: Session) -> int:
                 file=sys.stderr,
             )
             return 1
-        from rumen.classifier.metrics import snapshots_in_range
         from rumen.config import load_config
 
         cfg = load_config(args.config)
@@ -328,8 +548,7 @@ def _cmd_classify(args, session: Session) -> int:
             return 1
         print(
             json.dumps(
-                snapshots_in_range(
-                    session,
+                store.classifier_snapshots(
                     since=since,
                     until=until,
                     threshold=cfg.classifier_escalation_alarm_threshold,
@@ -346,8 +565,7 @@ def _cmd_classify(args, session: Session) -> int:
             from rumen.config import load_config
 
             out_of_scope = load_config(args.config).out_of_scope
-        correction = record_classification_review(
-            session,
+        correction = store.record_classification_review(
             item_table=args.item_table,
             item_id=args.item_id,
             facet=args.facet,
@@ -358,38 +576,22 @@ def _cmd_classify(args, session: Session) -> int:
             out_of_scope=out_of_scope,
             route=args.route,
         )
-        session.commit()
     except ValueError as exc:
-        session.rollback()
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    except Exception:
-        session.rollback()
-        raise
-    print(
-        json.dumps(
-            {
-                "id": correction.id,
-                "item_table": correction.item_table,
-                "item_id": correction.item_id,
-                "facet": correction.facet,
-                "action": correction.action,
-                "status": correction.status,
-            }
-        )
-    )
+    print(json.dumps(correction))
     return 0
 
 
 def _cmd_run(
     args,
-    session: Session,
+    store: CurationStore,
     *,
     config: PipelineConfig | None = None,
     notification_channel_resolver: NotificationChannelResolver | None = None,
 ) -> int:
     from rumen.config import load_config
-    from rumen.jobs import run_backlog_refresh, run_pipeline
+    from rumen.jobs import run_backlog_refresh, run_pipeline_with_store
 
     if not args.config:
         print("error: --config (or RUMEN_CONFIG) is required for `rumen run`", file=sys.stderr)
@@ -398,9 +600,12 @@ def _cmd_run(
     reports = None
     if cfg.classifier_path:
         from rumen.classifier.fit import load_classifier
+        from rumen.embeddings import resolve_tier1_embedder
 
         try:
-            reports = load_classifier(cfg.classifier_path)
+            reports = load_classifier(
+                cfg.classifier_path, provider=resolve_tier1_embedder(cfg.tier1_embedder)
+            )
         except ValueError as exc:
             print(
                 f"warning: HMC classifier bundle {cfg.classifier_path!r} is unusable ({exc}) — "
@@ -442,7 +647,7 @@ def _cmd_run(
     )
     refresh = (
         run_backlog_refresh(
-            session,
+            store,
             config=cfg,
             digest_enabled=bool(args.digest),
             digest_period_days=args.digest_period_days,
@@ -455,11 +660,16 @@ def _cmd_run(
         if mining_enabled
         else None
     )
-    result = refresh.pipeline if refresh is not None else run_pipeline(session, **pipeline_kwargs)
+    result = (
+        refresh.pipeline
+        if refresh is not None
+        else run_pipeline_with_store(store, **pipeline_kwargs)
+    )
     print(
         json.dumps(
             {
                 "ingested": {r.source: r.items_passed_filter for r in result.ingest_runs},
+                "failed_sources": result.failed_sources,
                 "skipped_for_host": cfg.skipped_for_host,
                 "classified": result.classified,
                 "grouped": result.grouped,
@@ -473,6 +683,11 @@ def _cmd_run(
             }
         )
     )
+    for source in result.failed_sources:
+        print(
+            f"warning: ingestion failed for source {source!r}; see rumen feed status",
+            file=sys.stderr,
+        )
     if result.llm_budget_tripped:
         print(
             f"warning: Tier-2 LLM budget/breaker tripped ({result.llm_calls} calls, "
@@ -502,13 +717,11 @@ def _cmd_run(
             )
         )
     elif getattr(args, "digest", False):
-        # End-to-end: synthesize the period digest right after the refresh. Extractive
-        # (zero-LLM, D-17) so the refresh always produces a digest regardless of LLM health.
-        from rumen.jobs import run_digest
+        from rumen.jobs import run_digest_with_store
 
         now = datetime.now(UTC)
-        digest = run_digest(
-            session,
+        digest = run_digest_with_store(
+            store,
             llm_command=cfg.llm_command,
             period_start=now - timedelta(days=args.digest_period_days),
             period_end=now,
@@ -517,15 +730,16 @@ def _cmd_run(
             local_polish=args.local_polish,
             local_model_id=(cfg.local_llm_by_host.get(cfg.ai_host) or {}).get("model_id"),
         )
-        _append_backlog_candidate_references(session, digest)
+        _append_backlog_candidate_references(store, digest)
         print(json.dumps({"digest_id": digest.id, "period_end": digest.period_end.isoformat()}))
     return result.exit_code
 
 
 def _cmd_backlog(
     args,
-    session: Session,
+    store: CurationStore,
     *,
+    config: PipelineConfig | None = None,
     notification_channel_resolver: NotificationChannelResolver | None = None,
 ) -> int:
     if args.backlog_command == "mine":
@@ -541,7 +755,7 @@ def _cmd_backlog(
         config = load_config(args.config)
         channel, channel_setup_error = _resolve_notification_channel(notification_channel_resolver)
         result = run_backlog_mining(
-            session,
+            store,
             config=config,
             channel=channel,
             channel_setup_error=channel_setup_error,
@@ -557,134 +771,140 @@ def _cmd_backlog(
         )
         return 0 if result.error is None else 1
 
-    from sqlalchemy import select
-
-    from rumen.backlog_mining.projection import build_cc_task_plan
+    from rumen.backlog_mining.promotion import PromotionExecutor
     from rumen.backlog_mining.repository import CandidateRepositoryError
-    from rumen.backlog_mining.review import (
-        CandidateRenderError,
-        candidate_for_identifier,
-        candidate_review,
-        render_candidate,
-        review_candidate,
-    )
-    from rumen.models import BacklogCandidate
+    from rumen.backlog_mining.review import CandidateRenderError
 
+    reviewing = args.backlog_command == "review"
     try:
-        if args.backlog_command == "show":
-            print(json.dumps(candidate_review(session, args.candidate), indent=2, default=str))
+        if args.backlog_command == "auto-review":
+            from rumen.backlog_mining.auto_review import auto_review
+            from rumen.config import PipelineConfig, load_config
+
+            if config is None:
+                config = load_config(args.config) if args.config else PipelineConfig()
+            print(json.dumps(auto_review(store, config), indent=2))
             return 0
-        if args.backlog_command == "list":
-            statement = select(BacklogCandidate).order_by(
-                BacklogCandidate.created_at, BacklogCandidate.id
-            )
-            if args.state:
-                statement = statement.where(BacklogCandidate.state == args.state)
-            candidates = []
-            for candidate in session.scalars(statement):
-                entry = {
-                    "id": candidate.id,
-                    "fingerprint": candidate.fingerprint,
-                    "state": candidate.state,
-                }
-                if candidate.state in {"accepted", "edited"}:
-                    draft = render_candidate(session, candidate.id)
-                    entry["draft"] = {
-                        "title": draft.title,
-                        "body": draft.body,
-                        "evidence_links": draft.evidence_links,
-                    }
-                candidates.append(entry)
-            print(json.dumps(candidates, indent=2, default=str))
-            return 0
-        if args.backlog_command != "review":
-            return 2
-
-        candidate = candidate_for_identifier(session, args.candidate)
-        creation_requested = args.create_cc_task
-        config = None
-        if creation_requested:
-            if not args.config:
-                raise ValueError(
-                    "--config (or RUMEN_CONFIG) is required for `rumen backlog review --create-cc-task`"
-                )
-            from rumen.config import load_config
-
-            config = load_config(args.config)
-            if not args.cc_session:
-                raise ValueError("--cc-session is required when requesting a CC-task plan")
-        frame = review_candidate(
-            session,
-            args.candidate,
-            action=args.action,
-            actor=args.actor,
-            rationale=args.rationale,
-            payload={
-                "cc_task_creation_requested": creation_requested,
-                "cc_session": args.cc_session if creation_requested else None,
-            },
-        )
-        output: dict[str, object] = {
-            "frame_id": frame.frame_id,
-            "candidate_id": candidate.id,
-            "action": frame.action,
-        }
-        if args.promote_as:
-            from rumen.backlog_mining.promotion import (
-                PromotionExecutor,
-                PromotionRequest,
-            )
-
-            output["promotion"] = PromotionExecutor(session).execute(
-                candidate,
-                PromotionRequest(
-                    primitive=args.promote_as,
-                    actor=args.actor,
+        if args.backlog_command == "release":
+            with store.backlog_review() as review:
+                output = PromotionExecutor(review).release(
+                    args.store_directory,
+                    candidate_id=args.candidate,
                     existing_task=args.existing_task,
-                    operation_id=args.operation_id,
-                    body_file=args.body_file,
-                    task_status=args.task_status,
-                    reason=args.reason,
-                    new_task_title=args.new_task_title,
-                    new_task_description_file=args.new_task_description_file,
-                    new_task_priority=args.new_task_priority,
-                    new_task_status=args.new_task_status,
-                    epic_title=args.epic_title,
-                    epic_description_file=args.epic_description_file,
-                    epic_priority=args.epic_priority,
-                    epic_status=args.epic_status,
-                    approved_plan=args.approved_plan,
-                    confirm_plan=args.confirm_plan,
-                ),
-            )
-        if creation_requested:
-            draft = render_candidate(session, candidate.id)
-            output["cc_task_plan"] = build_cc_task_plan(
-                candidate,
-                draft,
-                enabled=config.cc_task_creation.enabled,
-                requested_session=args.cc_session,
-                invoking_session=os.environ.get("RUMEN_CC_SESSION", ""),
-            )
-        session.commit()
+                    dry_run=args.dry_run,
+                    actor=args.actor,
+                    rationale=args.rationale,
+                )
+            print(json.dumps(output, indent=2))
+            return 0
+        with store.backlog_review(write=reviewing, commit_on_promotion_error=reviewing) as review:
+            if args.backlog_command == "show":
+                print(
+                    json.dumps(
+                        review.backlog_candidate_review(args.candidate), indent=2, default=str
+                    )
+                )
+                return 0
+            if args.backlog_command == "list":
+                candidates = review.list_backlog_candidates(state=args.state, include_drafts=True)
+                print(json.dumps(candidates, indent=2, default=str))
+                return 0
+            if not reviewing:
+                return 2
+            output = _backlog_review_output(args, review)
         print(json.dumps(output, indent=2))
         return 0
     except (CandidateRepositoryError, CandidateRenderError, ValueError) as exc:
-        # A promotion failure is itself a durable safety receipt.  Its preceding
-        # human disposition and the failed journal row must survive this CLI error.
-        from rumen.backlog_mining.promotion import PromotionError
-
-        if isinstance(exc, PromotionError):
-            session.commit()
-        else:
-            session.rollback()
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
 
-def _cmd_digest(args, session: Session) -> int:
+def _backlog_review_output(args, store: CurationStore) -> dict[str, object]:
+    from rumen.backlog_mining.projection import build_cc_task_plan
+    from rumen.backlog_mining.promotion import PromotionExecutor, PromotionRequest
     from rumen.config import load_config
-    from rumen.jobs import run_digest
+
+    candidate = store.backlog_review_target(args.candidate)
+    creation_requested = args.create_cc_task
+    config = None
+    if creation_requested:
+        if not args.config:
+            raise ValueError(
+                "--config (or RUMEN_CONFIG) is required for `rumen backlog review --create-cc-task`"
+            )
+        config = load_config(args.config)
+        if not args.cc_session:
+            raise ValueError("--cc-session is required when requesting a CC-task plan")
+    frame = store.record_backlog_disposition(
+        args.candidate,
+        action=args.action,
+        actor=args.actor,
+        rationale=args.rationale,
+        payload={
+            "cc_task_creation_requested": creation_requested,
+            "cc_session": args.cc_session if creation_requested else None,
+        },
+    )
+    output: dict[str, object] = {
+        "frame_id": frame.frame_id,
+        "candidate_id": candidate.id,
+        "action": frame.action,
+    }
+    if args.promote_as:
+        assert frame.candidate_id is not None
+        promotion = PromotionRequest(
+            primitive=args.promote_as,
+            actor=args.actor,
+            existing_task=args.existing_task,
+            operation_id=args.operation_id,
+            body_file=args.body_file,
+            task_status=args.task_status,
+            reason=args.reason,
+            new_task_title=args.new_task_title,
+            new_task_description_file=args.new_task_description_file,
+            new_task_priority=args.new_task_priority,
+            new_task_status=args.new_task_status,
+            epic_title=args.epic_title,
+            epic_description_file=args.epic_description_file,
+            epic_priority=args.epic_priority,
+            epic_status=args.epic_status,
+            approved_plan=args.approved_plan,
+            confirm_plan=args.confirm_plan,
+        )
+        output["promotion"] = PromotionExecutor(store).promote(frame.candidate_id, promotion)
+    if config is not None:
+        draft = store.render_backlog_candidate(candidate.id)
+        output["cc_task_plan"] = build_cc_task_plan(
+            store.backlog_review_target(str(candidate.id)),
+            draft,
+            enabled=config.cc_task_creation.enabled,
+            requested_session=args.cc_session,
+            invoking_session=os.environ.get("RUMEN_CC_SESSION", ""),
+        )
+    return output
+
+
+def _digest_period(args: argparse.Namespace, *, weekly: bool = False) -> tuple[datetime, datetime]:
+    now = datetime.now(UTC)
+    if args.week_of or (weekly and not (args.period_start or args.period_end)):
+        if args.week_of and (args.period_start or args.period_end):
+            raise ValueError("choose a week or an explicit period")
+        day = date.fromisoformat(args.week_of) if args.week_of else now.date()
+        monday = day - timedelta(days=day.weekday())
+        period_end = datetime(monday.year, monday.month, monday.day, tzinfo=UTC)
+    else:
+        period_end = datetime.fromisoformat(args.period_end) if args.period_end else now
+    period_start = (
+        datetime.fromisoformat(args.period_start)
+        if args.period_start
+        else period_end - timedelta(days=7)
+    )
+    return period_start, period_end
+
+
+def _cmd_digest(args, store: CurationStore) -> int:
+    from rumen.config import load_config
+    from rumen.jobs import run_digest_with_store
 
     if not args.config:
         print("error: --config (or RUMEN_CONFIG) is required for `rumen digest`", file=sys.stderr)
@@ -694,15 +914,13 @@ def _cmd_digest(args, session: Session) -> int:
     if abstractive and cfg.llm_command is None:
         print("error: --abstractive requested but config has no llm_command", file=sys.stderr)
         return 1
-    now = datetime.now(UTC)
-    period_end = datetime.fromisoformat(args.period_end) if args.period_end else now
-    period_start = (
-        datetime.fromisoformat(args.period_start)
-        if args.period_start
-        else period_end - timedelta(days=7)
-    )
-    digest = run_digest(
-        session,
+    try:
+        period_start, period_end = _digest_period(args)
+    except ValueError:
+        print("Invalid digest period.", file=sys.stderr)
+        return 1
+    digest = run_digest_with_store(
+        store,
         llm_command=cfg.llm_command,
         period_start=period_start,
         period_end=period_end,
@@ -713,34 +931,63 @@ def _cmd_digest(args, session: Session) -> int:
         local_polish=args.local_polish,
         local_model_id=(cfg.local_llm_by_host.get(cfg.ai_host) or {}).get("model_id"),
     )
-    _append_backlog_candidate_references(session, digest)
+    _append_backlog_candidate_references(store, digest)
     print(json.dumps({"digest_id": digest.id, "period_end": digest.period_end.isoformat()}))
     return 0
 
 
-def _append_backlog_candidate_references(session: Session, digest) -> None:
-    """Store read-only review commands for candidates already associated with a digest."""
-    from sqlalchemy import select
+def _cmd_digest_send(args: argparse.Namespace, store: CurationStore | None = None) -> int:
+    from rumen.config import PipelineConfig, load_config, migration_target_identity
+    from rumen.db.migrate import prepare_runtime_store
+    from rumen.digest_delivery import send_digest
+    from rumen.storage import open_store
 
+    try:
+        config = load_config(args.config) if args.config else PipelineConfig()
+    except Exception:
+        print("Digest email configuration could not be loaded.", file=sys.stderr)
+        return 1
+    if not config.digest_email.recipient or not config.digest_email.sender:
+        print("Digest email suppressed.")
+        return 0
+    try:
+        bounds = _digest_period(args, weekly=True)
+        period_start, period_end = [
+            bound.astimezone(UTC) if bound.tzinfo is not None else bound.replace(tzinfo=UTC)
+            for bound in bounds
+        ]
+        if period_start >= period_end or (args.period_start and not args.period_end):
+            raise ValueError("invalid digest bounds")
+    except (OverflowError, ValueError):
+        print("Invalid digest period.", file=sys.stderr)
+        return 1
+    try:
+        if store is None:
+            store = open_store(config)
+            prepare_runtime_store(
+                store, backlog_target_identity=migration_target_identity(args.config)
+            )
+        status, message = send_digest(store, config.digest_email, period_start, period_end)
+    except Exception:
+        print("Digest edition could not be processed.", file=sys.stderr)
+        return 1
+    print(message, file=sys.stderr if status else sys.stdout)
+    return status
+
+
+def _append_backlog_candidate_references(store: CurationStore, digest: StoredDigest) -> None:
     from rumen.digest import append_backlog_candidate_review_references
-    from rumen.models import BacklogCandidate
 
-    candidates = list(
-        session.scalars(
-            select(BacklogCandidate)
-            .where(BacklogCandidate.digest_id == digest.id)
-            .order_by(BacklogCandidate.id)
-        )
-    )
-    digest.content_markdown = append_backlog_candidate_review_references(
+    fingerprints = store.digest_candidate_fingerprints(digest.id)
+    markdown = append_backlog_candidate_review_references(
         digest.content_markdown,
-        [{"id": candidate.id, "fingerprint": candidate.fingerprint} for candidate in candidates],
+        [{"fingerprint": fingerprint} for fingerprint in fingerprints],
     )
-    session.commit()
+    store.save_digest_markdown(digest.id, markdown if markdown != digest.content_markdown else None)
 
 
-def _cmd_fit_classifier(args, session: Session) -> int:
-    from rumen.classifier.fit import fit_from_session, save_classifier
+def _cmd_fit_classifier(args, store: CurationStore) -> int:
+    from rumen.classifier.fit import fit_from_store, save_classifier
     from rumen.config import load_config
 
     if not args.config:
@@ -756,8 +1003,19 @@ def _cmd_fit_classifier(args, session: Session) -> int:
             "error: no artifact path — set classifier_path in config or pass --out", file=sys.stderr
         )
         return 1
+    from rumen.embeddings import resolve_tier1_embedder
+
     try:
-        reports = fit_from_session(session, path_consistency_floor=cfg.tau_class)
+        reports = fit_from_store(
+            store,
+            provider=resolve_tier1_embedder(cfg.tier1_embedder),
+            facets=args.facet,
+            path_consistency_floor=cfg.tau_class,
+            seed_existing=args.seed_existing,
+            provisional_gold_path=args.gold_file,
+            teacher_file=args.teacher_file,
+            model=args.model,
+        )
     except ValueError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
@@ -784,12 +1042,72 @@ def _cmd_fit_classifier(args, session: Session) -> int:
     return 0
 
 
-def _cmd_taxonomy_audit(args, session: Session) -> int:
+def _cmd_gold_sample(args, store: CurationStore) -> int:
+    from rumen.taxonomy.hmc.gold_sample import sample_adjudication_from_store
+
+    sample = sample_adjudication_from_store(
+        store, facet=args.facet, count=args.count, seed=args.seed
+    )
+    Path(args.out).write_text(json.dumps(sample, indent=2))
+    print(json.dumps({"out": args.out, "items": len(sample["items"])}))
+    return 0
+
+
+def _cmd_teacher_pass(args, store: CurationStore) -> int:
+    from rumen.config import load_config
+    from rumen.taxonomy.bootstrap.llm_teacher import write_teacher_labels
+    from rumen.taxonomy.hmc.gold_eval import gold_examples_from_store
+    from rumen.taxonomy.hmc.gold_sample import sample_adjudication_from_store
+
+    if not args.config:
+        print(
+            "error: --config (or RUMEN_CONFIG) is required for `rumen teacher-pass`",
+            file=sys.stderr,
+        )
+        return 1
+    llm_command = load_config(args.config).llm_command
+    if llm_command is None:
+        print("error: no llm_command configured", file=sys.stderr)
+        return 1
+    gold = gold_examples_from_store(store, facet=args.facet, provisional_path=args.gold_file)
+    sample = sample_adjudication_from_store(
+        store,
+        facet=args.facet,
+        count=args.count,
+        seed=args.seed,
+        exclude_items=frozenset(e.item_key for e in gold if e.item_key is not None),
+    )
+    items = store.offline_feed_items([row["item_id"] for row in sample["items"]])
+    stored_concepts = store.offline_facet_concepts(args.facet, ordered=True)
+    written = write_teacher_labels(
+        [item for item in items if item is not None],
+        llm_command,
+        args.out,
+        concepts=stored_concepts,
+        facet=args.facet,
+        workers=args.workers,
+    )
+    print(json.dumps({"out": args.out, "sampled": len(items), "written": written}))
+    return 0
+
+
+def _cmd_titles_generate(args, store: CurationStore, *, config: PipelineConfig | None) -> int:
+    from dataclasses import asdict
+
+    from rumen.config import PipelineConfig, load_config
+    from rumen.jobs import run_titles_generate_with_store
+
+    if config is None:
+        config = load_config(args.config) if args.config else PipelineConfig()
+    print(json.dumps(asdict(run_titles_generate_with_store(store, config))))
+    return 0
+
+
+def _cmd_taxonomy_audit(args, store: CurationStore) -> int:
     import uuid
 
     from rumen.config import load_config
-    from rumen.jobs import run_taxonomy_audit
-    from rumen.taxonomy.audit.rollback import rollback_revision
+    from rumen.jobs import run_taxonomy_audit_with_store
 
     if not args.config:
         print(
@@ -800,20 +1118,17 @@ def _cmd_taxonomy_audit(args, session: Session) -> int:
     cfg = load_config(args.config)
     if args.rollback_revision is not None:
         try:
-            revision = rollback_revision(
-                session,
+            revision = store.rollback_taxonomy_revision(
                 args.rollback_revision,
                 audit_run_id=f"rollback-{uuid.uuid4()}",
             )
-            session.commit()
         except ValueError as exc:
-            session.rollback()
             print(f"error: {exc}", file=sys.stderr)
             return 1
-        print(json.dumps({"revision_id": revision.id, "reverts": revision.reverts}))
+        print(json.dumps(revision))
         return 0
-    result = run_taxonomy_audit(
-        session,
+    result = run_taxonomy_audit_with_store(
+        store,
         llm_command=cfg.llm_command,
         crowded_item_threshold=cfg.taxonomy_audit_crowded_item_threshold,
         sparse_item_threshold=cfg.taxonomy_audit_sparse_item_threshold,
@@ -832,38 +1147,128 @@ def _cmd_taxonomy_audit(args, session: Session) -> int:
     return result.exit_code
 
 
+def _cmd_capture(args: argparse.Namespace) -> int:
+    from sqlalchemy import create_engine
+
+    from rumen.capture.cli import request_from_namespace
+    from rumen.capture.models import CaptureError
+    from rumen.capture.service import BdTaskStoreAdapter, BeadsCurateAdapter, CaptureService
+
+    dsn = getattr(args, "db_dsn", None)
+    if not dsn:
+        sys.stderr.write(
+            json.dumps({"error": "bad_request", "message": "capture requires --db-dsn"}) + "\n"
+        )
+        return 2
+    beads_dir = Path(args.beads_dir)
+    service = CaptureService(
+        create_engine(dsn),
+        curation=BeadsCurateAdapter(beads_dir),
+        task_store=BdTaskStoreAdapter(beads_dir),
+        expected_store=getattr(args, "store_name", None),
+    )
+    try:
+        request = request_from_namespace(args)
+        response = service.capture(request)
+    except CaptureError as exc:
+        sys.stderr.write(json.dumps({"error": exc.code, "message": exc.message}) + "\n")
+        return 2
+    sys.stdout.write(json.dumps(response.to_dict(), sort_keys=True) + "\n")
+    return 0
+
+
+def _cmd_export_evidence(args: argparse.Namespace, scrubber: Scrubber | None) -> int:
+    from rumen.config import PipelineConfig, load_config
+    from rumen.db.engine import read_only_engine
+    from rumen.evidence_export import EvidenceExportError, export_evidence, load_default_scrubber
+    from rumen.storage import preflight_storage, resolve_database_dsn
+
+    extracted_at = datetime.now(UTC).isoformat()
+    try:
+        if scrubber is None:
+            scrubber = load_default_scrubber()
+        config = load_config(args.config) if args.config else PipelineConfig()
+        preflight_storage(config)
+        with read_only_engine(resolve_database_dsn(config)) as engine, Session(engine) as session:
+            written = export_evidence(session, args.out, scrubber, extracted_at=extracted_at)
+    except EvidenceExportError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception:
+        print("error: evidence export failed", file=sys.stderr)
+        return 1
+    noun = "record" if written == 1 else "records"
+    print(f"Exported {written} evidence {noun}.")
+    return 0
+
+
 def main(
     argv: list[str] | None = None,
     *,
     notification_channel_resolver: NotificationChannelResolver | None = None,
+    scrubber: Scrubber | None = None,
 ) -> int:
     import logging
 
     from rumen.config import (
+        BacklogAutoReviewConfigError,
         PipelineConfig,
         load_config,
         migration_target_identity,
     )
-    from rumen.db.migrate import upgrade_to_head
-    from rumen.storage import open_storage
+    from rumen.db.migrate import prepare_runtime_store
+    from rumen.storage import open_store
 
-    args = _build_parser().parse_args(argv)
-    # Phase timings + warnings go to stderr so a long/stalled run is observable live
-    # (RUMEN_LOG_LEVEL overrides; default INFO).
+    module_name = f"{__package__}._operator_cli"
+    try:
+        register = import_module(module_name).add_parser
+    except ModuleNotFoundError as exc:
+        if exc.name != module_name:
+            raise
+        register = None
+    args = sources_api_cli.parse_args(_build_parser(register), argv)
+    if handler := getattr(args, "_operator_handler", None):
+        return handler(args)
+    if args.group == "sources-api":
+        return sources_api_cli.run(args)
+    if args.group == "capture":
+        return _cmd_capture(args)
+    if args.group == "export-evidence":
+        return _cmd_export_evidence(args, scrubber)
     logging.basicConfig(
         level=os.environ.get("RUMEN_LOG_LEVEL", "INFO"),
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
         stream=sys.stderr,
     )
+    if args.group == "digest-send":
+        return _cmd_digest_send(args)
     config_path = getattr(args, "config", os.environ.get("RUMEN_CONFIG"))
-    config = load_config(config_path) if config_path else PipelineConfig()
+    try:
+        config = load_config(config_path) if config_path else PipelineConfig()
+    except (OSError, TypeError, ValueError) as exc:
+        if args.group != "backlog" or args.backlog_command != "auto-review":
+            raise
+        reason = str(exc) if isinstance(exc, BacklogAutoReviewConfigError) else type(exc).__name__
+        print(f"error: invalid backlog auto-review configuration ({reason})", file=sys.stderr)
+        return os.EX_CONFIG
+    if args.group == "web":
+        from rumen.web import WebStartupError, start_server
+
+        try:
+            start_server(config, host=args.host, port=args.port)
+        except WebStartupError as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     target_identity = migration_target_identity(config_path) if config_path else None
-    engine = open_storage(config)
-    upgrade_to_head(engine, backlog_target_identity=target_identity)
-    with Session(engine) as session:
+    store = open_store(config)
+    prepare_runtime_store(store, backlog_target_identity=target_identity)
+    if args.group == "backlog" and args.backlog_command == "auto-review":
+        return _run_parsed(args, store, config=config)
+    with store.feed_surface() as scoped_store:
         return _run_parsed(
             args,
-            session,
+            scoped_store,
             config=config,
             notification_channel_resolver=notification_channel_resolver,
         )

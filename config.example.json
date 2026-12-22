@@ -6,7 +6,24 @@
   "storage": {
     "backend": "sqlalchemy"
   },
+  "remote_mcp": {
+    "enabled": false,
+    "login": "google",
+    "owner": "owner",
+    "google_client_id": "CLIENT_ID.apps.googleusercontent.com",
+    "google_client_secret_env": "RUMEN_GOOGLE_CLIENT_SECRET",
+    "google_allowed_sub": "GOOGLE_ACCOUNT_SUBJECT",
+    "google_allowed_email": "owner@example.invalid",
+    "google_redirect_path": "/oauth/google/callback",
+    "session_signing_key": null,
+    "redirect_uris": ["https://connector.example.invalid/callback"],
+    "audit_path": "/var/lib/rumen/remote-mcp-audit.jsonl"
+  },
   "sources": [],
   "backlog_mining_enabled": false,
+  "backlog_max_rank_position": 60,
+  "backlog_auto_accept_score": 70,
+  "backlog_auto_defer_score": 40,
+  "backlog_require_human_approval": true,
   "classifier_escalation_alarm_threshold": 0.25
 }

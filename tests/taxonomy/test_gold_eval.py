@@ -33,7 +33,6 @@ def test_gold_eval_when_held_out_human_labels_then_reports_facet_precision_and_r
     classifier = FacetHMCClassifier("topic", HashingEmbeddingProvider()).fit(
         [("alpha human gold", 1)]
     )
-    # This deterministic fixture is human gold, deliberately separate from any bootstrap labels.
     gold = [GoldExample("alpha human gold", frozenset({1})), GoldExample("unseen", frozenset({2}))]
 
     evaluation = evaluate_gold_set(classifier, gold, path_consistency_floor=0.9)

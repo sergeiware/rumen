@@ -1,0 +1,16 @@
+<li id="keyword-{{ keyword.id }}">
+  {% set edit_url = url_for('change_keyword', keyword_id=keyword.id, action='edit').path %}
+  <form class="filters" method="post" action="{{ edit_url }}" hx-post="{{ edit_url }}"
+        hx-target="closest li" hx-swap="outerHTML">
+    <label>Keyword <input name="keyword" value="{{ keyword.keyword }}" required></label>
+    <label>Type
+      <select name="keyword_type">
+        <option value="include"{% if keyword.keyword_type == 'include' %} selected{% endif %}>Include</option>
+        <option value="suppress"{% if keyword.keyword_type == 'suppress' %} selected{% endif %}>Suppress</option>
+      </select>
+    </label>
+    <button type="submit">Save</button>
+    <button type="button" hx-post="{{ url_for('change_keyword', keyword_id=keyword.id, action='remove').path }}"
+            hx-confirm="Remove the keyword ‘{{ keyword.keyword }}’?">Remove</button>
+  </form>
+</li>

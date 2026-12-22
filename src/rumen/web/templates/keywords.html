@@ -1,0 +1,21 @@
+{% extends "management.html" %}
+{% block title %}Keywords{% endblock %}
+{% block management_content %}
+<h1>Keywords</h1>
+<form class="filters" method="post" action="{{ url_for('add_keyword').path }}"
+      hx-post="{{ url_for('add_keyword').path }}" hx-target="#keyword-list" hx-swap="beforeend">
+  <label>Keyword <input name="keyword" required></label>
+  <label>Type
+    <select name="keyword_type">
+      <option value="include">Include</option>
+      <option value="suppress">Suppress</option>
+    </select>
+  </label>
+  <button type="submit">Add keyword</button>
+</form>
+<ul id="keyword-list">
+  {% for keyword in keywords %}
+  {% include "keyword_row.html" %}
+  {% endfor %}
+</ul>
+{% endblock %}

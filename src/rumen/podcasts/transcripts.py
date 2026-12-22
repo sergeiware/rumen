@@ -110,7 +110,7 @@ def _cue_segments(text: str, *, vtt: bool) -> list[TranscriptSegment]:
             continue
         cue = _CUE.match(line)
         if cue is None and not vtt and index + 1 < len(lines):
-            index += 1  # optional SRT numeric ordinal
+            index += 1
             cue = _CUE.match(lines[index].strip())
         if cue is None:
             raise TranscriptError("invalid transcript cue")

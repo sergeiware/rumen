@@ -9,11 +9,13 @@ writes **no** partial digest — the prior digest stays latest.
 
 from __future__ import annotations
 
+import html
 import re
+from collections.abc import Sequence
 from copy import deepcopy
+from dataclasses import replace
 from datetime import datetime
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.embeddings import (
@@ -24,22 +26,22 @@ from rumen.embeddings import (
 )
 from rumen.grouping.merge import _authority
 from rumen.llm import LlmCommand, parse_json_response
-from rumen.models import (
-    Digest,
-    DigestEntity,
-    FeedItem,
-    ItemConcept,
-    SkosConcept,
-    SkosRelation,
-    TopicEntity,
+from rumen.models import Digest, FeedItem, TopicEntity
+from rumen.storage import (
+    CurationStore,
+    DigestSource,
+    DigestTopic,
+    SqlAlchemyCurationStore,
+    StoredDigest,
 )
 
-_ACTION_SECTIONS = ("active_tool_updates", "immediate_techniques", "horizon_developments")
+ACTION_SECTION_TITLES = {
+    "active_tool_updates": "Active Tool Updates",
+    "immediate_techniques": "Immediate Techniques",
+    "horizon_developments": "Horizon Developments",
+}
+_ACTION_SECTIONS = tuple(ACTION_SECTION_TITLES)
 
-# D-17 deterministic category→section routing (config-overridable via ``section_map``).
-# T-19 keys the configured ``digest_section_map`` by a top-level topic concept's
-# lower-cased ``pref_label``; legacy category keys use that same normalization.
-# Unmapped values fall to horizon developments.
 _DEFAULT_SECTION_MAP = {
     "tool": "active_tool_updates",
     "launch": "active_tool_updates",
@@ -49,6 +51,14 @@ _DEFAULT_SECTION_MAP = {
 _DEFAULT_SECTION = "horizon_developments"
 
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+_BLOCK_TAG = re.compile(
+    r"</?(?:br|p|li|ul|ol|div|pre|details|summary|h[1-6]|tr|blockquote)\b[^>]*>", re.IGNORECASE
+)
+_INLINE_TAG = re.compile(r"</?[A-Za-z][^>]*>")
+_BOILERPLATE_SENTENCE = re.compile(
+    r"(?:signed-off-by|co-authored-by|approved by|pull request resolved|full changelog)\b",
+    re.IGNORECASE,
+)
 _DISPLAY_TITLE_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 _DISPLAY_TITLE_MENTION = re.compile(r"(?<!\w)@\w+")
 _DISPLAY_TITLE_MAX_LENGTH = 80
@@ -75,7 +85,7 @@ Extractive digest:
 """
 
 
-def build_prompt(entities: list[TopicEntity]) -> str:
+def build_prompt(entities: Sequence[TopicEntity | DigestTopic]) -> str:
     lines = [
         f"- [{e.id}] ({e.category or 'uncategorized'}) {e.display_title or e.canonical_title} "
         f"<{e.canonical_url}> sources={e.source_count}"
@@ -99,14 +109,9 @@ def _route_sections(parsed: dict) -> dict:
 
 
 def _render_markdown(sections: dict, period_start: datetime, period_end: datetime) -> str:
-    titles = {
-        "active_tool_updates": "Active Tool Updates",
-        "immediate_techniques": "Immediate Techniques",
-        "horizon_developments": "Horizon Developments",
-    }
     out = [f"# Digest {period_start.date()} → {period_end.date()}", ""]
-    for key in _ACTION_SECTIONS:
-        out.append(f"## {titles[key]}")
+    for key, title in ACTION_SECTION_TITLES.items():
+        out.append(f"## {title}")
         entries = sections.get(key, [])
         if not entries:
             out.append("_(none)_")
@@ -175,36 +180,69 @@ def polish_extractive_digest(
     llm_command: LlmCommand,
     model_used: str,
 ) -> Digest:
-    """Atomically enrich extractive prose while retaining all membership and provenance.
+    store = SqlAlchemyCurationStore(session)
+    stored = polish_digest_with_store(
+        store,
+        digest=StoredDigest(
+            digest.id,
+            digest.period_start,
+            digest.period_end,
+            digest.content_json,
+            digest.content_markdown,
+            digest.model_used,
+        ),
+        llm_command=llm_command,
+        model_used=model_used,
+    )
+    if stored is None:
+        session.rollback()
+    return session.get(Digest, digest.id) or digest
 
-    The extractive digest has already committed.  Any command, schema, or transaction failure is
-    logged and leaves that durable result untouched; an explicitly configured command ladder may
-    still perform its own normal fallback internally.
-    """
+
+def polish_digest_with_store(
+    store: CurationStore,
+    *,
+    digest: StoredDigest,
+    llm_command: LlmCommand,
+    model_used: str,
+) -> StoredDigest | None:
     try:
         sections = _validated_polished_sections(
             digest.content_json, llm_command.run(build_polish_prompt(digest.content_json))
         )
-        digest.content_json = sections
-        digest.content_markdown = _render_markdown(sections, digest.period_start, digest.period_end)
-        digest.model_used = model_used
-        session.commit()
+        return store.save_digest_polish(
+            digest.id,
+            sections=sections,
+            markdown=_render_markdown(sections, digest.period_start, digest.period_end),
+            model_used=model_used,
+        )
     except Exception as exc:  # noqa: BLE001 - a polish failure must never erase the committed extractive digest
-        session.rollback()
         import logging
 
         logging.getLogger(__name__).warning(
             "local digest polish failed; retaining extractive digest: %s", exc
         )
-        return session.get(Digest, digest.id) or digest
-    return digest
+        return None
 
 
 def _split_sentences(text: str | None) -> list[str]:
-    text = (text or "").strip()
-    if not text:
-        return []
-    return [s.strip() for s in _SENTENCE_SPLIT.split(text) if s.strip()]
+    """Sentences of ``text`` with markup removed; feed content such as GitHub release notes is HTML.
+
+    Lines made only of a link or a commit trailer carry no summary content and are dropped."""
+    text = html.unescape(_INLINE_TAG.sub("", _BLOCK_TAG.sub("\n", text or "")))
+    sentences: list[str] = []
+    for line in text.splitlines():
+        for sentence in _SENTENCE_SPLIT.split(" ".join(line.split())):
+            if sentence and not _is_boilerplate(sentence):
+                sentences.append(sentence)
+    return sentences
+
+
+def _is_boilerplate(sentence: str) -> bool:
+    return (
+        _BOILERPLATE_SENTENCE.match(sentence) is not None
+        or _DISPLAY_TITLE_URL.fullmatch(sentence) is not None
+    )
 
 
 def _is_informative_title(title: str | None) -> bool:
@@ -217,7 +255,7 @@ def _is_informative_title(title: str | None) -> bool:
     )
 
 
-def _heuristic_display_title(constituents: list[FeedItem]) -> str:
+def _heuristic_display_title(constituents: Sequence[FeedItem | DigestSource]) -> str:
     """Derive a compact zero-LLM headline from social-style constituent text."""
     for constituent in constituents:
         for text in (constituent.title, constituent.content):
@@ -235,24 +273,37 @@ def ensure_display_title(
     constituents: list[FeedItem],
     llm_command: LlmCommand | None,
 ) -> str:
-    """Resolve the digest title for one selected entity without committing the transaction."""
+    """Set a selected entity's title, accepting the fallback when the ladder fails."""
+    title = resolve_display_title(entity, constituents, llm_command)
+    assert title is not None
+    entity.display_title = title
+    return title
+
+
+def resolve_display_title(
+    entity: TopicEntity | DigestTopic,
+    constituents: Sequence[FeedItem | DigestSource],
+    llm_command: LlmCommand | None,
+    *,
+    defer_on_failure: bool = False,
+) -> str | None:
+    """Resolve a title for lazy persistence or defer a failed background attempt."""
     if any(
         _authority(constituent.source) >= 2 and _is_informative_title(constituent.title)
         for constituent in constituents
     ):
-        entity.display_title = entity.canonical_title
-        return entity.display_title
+        return entity.canonical_title
 
     if entity.display_title is not None and entity.display_title.strip():
-        entity.display_title = entity.display_title
         return entity.display_title
 
     if not constituents:
-        entity.display_title = entity.canonical_title
-        return entity.display_title
+        return entity.canonical_title
 
     display_title = _heuristic_display_title(constituents)
-    if len(display_title) < _DISPLAY_TITLE_MIN_LENGTH and llm_command is not None:
+    if len(display_title) >= _DISPLAY_TITLE_MIN_LENGTH:
+        return display_title
+    if llm_command is not None:
         constituent_text = "\n".join(
             text
             for constituent in constituents
@@ -269,15 +320,14 @@ def ensure_display_title(
         except Exception:  # noqa: BLE001 - an unavailable fallback ladder must not fail a digest
             generated = ""
         if generated:
-            display_title = generated
+            return generated
 
-    entity.display_title = display_title
-    return display_title
+    return None if defer_on_failure else display_title
 
 
 def _extractive_summary(
-    entity: TopicEntity,
-    constituents: list[FeedItem],
+    entity: DigestTopic,
+    constituents: Sequence[DigestSource],
     provider: EmbeddingProvider,
     sentences_per_entity: int,
 ) -> str:
@@ -304,61 +354,13 @@ def _extractive_summary(
         key=lambda i: cosine_similarity(vectors[i], centroid),
         reverse=True,
     )[:sentences_per_entity]
-    scored.sort()  # keep the selected sentences in their original reading order
+    scored.sort()
     return " ".join(candidates[i] for i in scored)
 
 
-def _top_level_topic_label(session: Session, entity_id: int) -> str | None:
-    """Return the deterministic root label for an entity's topic-facet assignment.
-
-    A valid taxonomy has one topic path.  If an in-progress taxonomy has multiple
-    broader parents, select the lowest-id root deterministically rather than making
-    routing depend on database row order.  A cycle or a missing concept is treated as
-    unresolved so the legacy category migration fallback remains available.
-    """
-    assignment = session.scalar(
-        select(ItemConcept)
-        .where(
-            ItemConcept.item_table == "topic_entities",
-            ItemConcept.item_id == entity_id,
-            ItemConcept.facet == "topic",
-        )
-        .order_by(ItemConcept.id)
-    )
-    if assignment is None:
-        return None
-
-    concept = session.get(SkosConcept, assignment.concept_id)
-    if concept is None:
-        return None
-    current_ids = {concept.id}
-    visited: set[int] = set()
-    root_ids: set[int] = set()
-    while current_ids:
-        if current_ids & visited:
-            return None
-        visited.update(current_ids)
-        relations = session.execute(
-            select(SkosRelation.source_concept_id, SkosRelation.target_concept_id).where(
-                SkosRelation.source_concept_id.in_(current_ids),
-                SkosRelation.relation_type == "broader",
-            )
-        ).all()
-        children_with_parents = {source_id for source_id, _ in relations}
-        root_ids.update(current_ids - children_with_parents)
-        parent_ids = {target_id for _, target_id in relations}
-        current_ids = parent_ids
-    if not root_ids:
-        return None
-    root = session.get(SkosConcept, min(root_ids))
-    return root.pref_label if root is not None else None
-
-
-def _section_for_entity(session: Session, entity: TopicEntity, routing: dict[str, str]) -> str:
-    """Route topic facet first, then legacy category, then the unchanged default."""
-    topic_label = _top_level_topic_label(session, entity.id)
-    if topic_label is not None:
-        section = routing.get(topic_label.lower())
+def _section_for_entity(entity: DigestTopic, routing: dict[str, str]) -> str:
+    if entity.topic_label is not None:
+        section = routing.get(entity.topic_label.lower())
         if section is not None:
             return section
     return routing.get((entity.category or "").lower(), _DEFAULT_SECTION)
@@ -378,25 +380,50 @@ def synthesize_digest_extractive(
     suppressed_examples: list[str] | None = None,
     model_used: str = "extractive",
 ) -> Digest:
-    """Zero-LLM digest (design D-17): deterministic facet/category→section routing + extractive
-    MiniLM-cosine sentence summaries. Always produces a digest — the failure mode fixed is
-    the hosted-LLM hard dependency (the digest no longer breaks when the LLM backend is down).
-    Optional local-LLM abstractive polish (D-16) is a later enrichment, not required here."""
+    store = SqlAlchemyCurationStore(session)
+    digest = synthesize_extractive_with_store(
+        store,
+        entity_ids=entity_ids,
+        period_start=period_start,
+        period_end=period_end,
+        provider=provider,
+        llm_command=llm_command,
+        section_map=section_map,
+        sentences_per_entity=sentences_per_entity,
+        suppressed_count=suppressed_count,
+        suppressed_examples=suppressed_examples,
+        model_used=model_used,
+    )
+    return store.legacy_digest(digest.id)
+
+
+def synthesize_extractive_with_store(
+    store: CurationStore,
+    *,
+    entity_ids: list[int],
+    period_start: datetime,
+    period_end: datetime,
+    provider: EmbeddingProvider | None = None,
+    llm_command: LlmCommand | None = None,
+    section_map: dict[str, str] | None = None,
+    sentences_per_entity: int = 2,
+    suppressed_count: int = 0,
+    suppressed_examples: list[str] | None = None,
+    model_used: str = "extractive",
+) -> StoredDigest:
     provider = provider or get_default_provider()
     routing = {**_DEFAULT_SECTION_MAP, **{k.lower(): v for k, v in (section_map or {}).items()}}
 
     sections: dict[str, list] = {s: [] for s in _ACTION_SECTIONS}
-    present_ids: list[int] = []
-    for eid in entity_ids:
-        entity = session.get(TopicEntity, eid)
-        if entity is None:
-            continue
-        present_ids.append(eid)
-        constituents = list(
-            session.scalars(select(FeedItem).where(FeedItem.topic_entity_id == eid))
-        )
-        display_title = ensure_display_title(session, entity, constituents, llm_command)
-        section = _section_for_entity(session, entity, routing)
+    display_titles: dict[int, str] = {}
+    topics = store.digest_topics(entity_ids, include_topic_labels=True)
+    for entity in topics:
+        constituents = entity.sources
+        display_title = resolve_display_title(entity, constituents, llm_command)
+        assert display_title is not None
+        if display_title != entity.display_title:
+            display_titles[entity.id] = display_title
+        section = _section_for_entity(entity, routing)
         sources = [c.url for c in constituents] or [entity.canonical_url]
         sections[section].append(
             {
@@ -405,7 +432,7 @@ def synthesize_digest_extractive(
                 "summary": _extractive_summary(
                     entity, constituents, provider, sentences_per_entity
                 ),
-                "action": "",  # no LLM to synthesize an action in the extractive path
+                "action": "",
                 "sources": sources,
             }
         )
@@ -415,19 +442,15 @@ def synthesize_digest_extractive(
         "examples": suppressed_examples or [],
     }
     markdown = _render_markdown(sections, period_start, period_end)
-    digest = Digest(
+    return store.save_digest(
         period_start=period_start,
         period_end=period_end,
-        content_json=sections,
-        content_markdown=markdown,
+        sections=sections,
+        markdown=markdown,
         model_used=model_used,
+        ranked_ids=[entity.id for entity in topics],
+        display_titles=display_titles,
     )
-    session.add(digest)
-    session.flush()
-    for rank_idx, eid in enumerate(present_ids):
-        session.add(DigestEntity(digest_id=digest.id, topic_entity_id=eid, rank=rank_idx))
-    session.commit()
-    return digest
 
 
 def _lock_abstractive_titles(
@@ -474,26 +497,47 @@ def synthesize_digest(
     suppressed_examples: list[str] | None = None,
     model_used: str = "unspecified",
 ) -> Digest:
-    """Synthesize + persist one digest. Raises ``ValueError`` or ``TypeError`` for invalid LLM
-    output before any row is written, so no partial digest is created."""
-    entities = [session.get(TopicEntity, eid) for eid in entity_ids]
-    entities = [e for e in entities if e is not None]
-    display_titles_by_url = {}
-    for entity in entities:
-        constituents = list(
-            session.scalars(select(FeedItem).where(FeedItem.topic_entity_id == entity.id))
-        )
-        display_titles_by_url[entity.canonical_url] = ensure_display_title(
-            session, entity, constituents, llm_command
-        )
+    store = SqlAlchemyCurationStore(session)
+    digest = synthesize_with_store(
+        store,
+        llm_command=llm_command,
+        entity_ids=entity_ids,
+        period_start=period_start,
+        period_end=period_end,
+        suppressed_count=suppressed_count,
+        suppressed_examples=suppressed_examples,
+        model_used=model_used,
+    )
+    return store.legacy_digest(digest.id)
 
-    raw = llm_command.run(build_prompt(entities))
-    parsed = parse_json_response(raw)  # raises ValueError → no partial write
+
+def synthesize_with_store(
+    store: CurationStore,
+    *,
+    llm_command: LlmCommand,
+    entity_ids: list[int],
+    period_start: datetime,
+    period_end: datetime,
+    suppressed_count: int = 0,
+    suppressed_examples: list[str] | None = None,
+    model_used: str = "unspecified",
+) -> StoredDigest:
+    display_titles: dict[int, str] = {}
+    display_titles_by_url: dict[str, str] = {}
+    titled_topics = []
+    for entity in store.digest_topics(entity_ids):
+        title = resolve_display_title(entity, entity.sources, llm_command)
+        assert title is not None
+        if title != entity.display_title:
+            display_titles[entity.id] = title
+        display_titles_by_url[entity.canonical_url] = title
+        titled_topics.append(replace(entity, display_title=title))
+
+    raw = llm_command.run(build_prompt(titled_topics))
+    parsed = parse_json_response(raw)
     if not isinstance(parsed, dict):
         raise TypeError("digest LLM output was not a JSON object")
 
-    # The abstractive contract gives the LLM its own section placement; unlike the
-    # extractive path, it has no category-keyed deterministic routing to replace.
     sections = _route_sections(parsed)
     _lock_abstractive_titles(sections, display_titles_by_url)
     sections["noise_suppressed"] = {
@@ -502,16 +546,12 @@ def synthesize_digest(
     }
     markdown = _render_markdown(sections, period_start, period_end)
 
-    digest = Digest(
+    return store.save_digest(
         period_start=period_start,
         period_end=period_end,
-        content_json=sections,
-        content_markdown=markdown,
+        sections=sections,
+        markdown=markdown,
         model_used=model_used,
+        ranked_ids=entity_ids,
+        display_titles=display_titles,
     )
-    session.add(digest)
-    session.flush()
-    for rank_idx, eid in enumerate(entity_ids):
-        session.add(DigestEntity(digest_id=digest.id, topic_entity_id=eid, rank=rank_idx))
-    session.commit()
-    return digest

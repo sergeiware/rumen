@@ -1,0 +1,17 @@
+{% extends "management.html" %}
+{% block title %}Manage views{% endblock %}
+{% block management_content %}
+<h1>Manage views</h1>
+<form class="filters" method="post" action="{{ url_for('add_view').path }}"
+      hx-post="{{ url_for('add_view').path }}" hx-target="#managed-view-list" hx-swap="beforeend">
+  <label>View name <input name="name" required></label>
+  <label>Category (optional) <input name="category"></label>
+  <label>Source (optional) <input name="source"></label>
+  <button type="submit">Create view</button>
+</form>
+<ul id="managed-view-list">
+  {% for saved in views %}
+  {% include "view_row.html" %}
+  {% endfor %}
+</ul>
+{% endblock %}

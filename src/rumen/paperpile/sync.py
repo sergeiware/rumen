@@ -6,14 +6,14 @@ import hashlib
 import json
 import sqlite3
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from rumen.paperpile.attachments import AttachmentError, manifest, safe_attachment
 from rumen.paperpile.cache import connect, last_snapshot, next_change_time
 from rumen.paperpile.identity import aliases_for, resolve_exact
-from rumen.paperpile.parsers import BibtexParseError, PaperRecord, parse_bibtex
+from rumen.paperpile.parsers import BibtexParseError, PaperRecord, parse_bibtex_report
 
 
 class PaperpileSyncError(RuntimeError):
@@ -42,6 +42,8 @@ class SyncSummary:
     attachments: int = 0
     orphans: int = 0
     quarantine: int = 0
+    untitled_keys: tuple[str, ...] = ()
+    conflict_keys: tuple[str, ...] = ()
     next_eligible_at: datetime | None = None
 
 
@@ -72,10 +74,18 @@ def _json_enrichment(path: Path | None, max_bytes: int) -> tuple[dict[str, dict]
     for record in records:
         if not isinstance(record, dict):
             raise PaperpileSyncError("JSON enrichment contains invalid record")
-        key = record.get("citation_key") or record.get("citationKey")
+        key = record.get("citation_key") or record.get("citationKey") or record.get("citekey")
         if isinstance(key, str):
             result[key] = record
     return result, digest
+
+
+def _with_json_doi(record: PaperRecord, enrichment: dict | None) -> PaperRecord:
+    doi = (enrichment or {}).get("doi")
+    if "doi" in record.identifiers or not isinstance(doi, str) or not doi.strip():
+        return record
+    identifiers = {**record.identifiers, "doi": " ".join(doi.split()).lower()}
+    return replace(record, identifiers=identifiers)
 
 
 def _record_payload(record: PaperRecord, enrichment: dict | None, observed_at: datetime) -> dict:
@@ -92,6 +102,7 @@ def _record_payload(record: PaperRecord, enrichment: dict | None, observed_at: d
         "date_precision": record.date_precision,
         "identifiers": record.identifiers,
         "abstract": record.abstract,
+        "venue": record.venue,
         "url": record.url,
         "folders": enrichment.get("folders", []),
         "labels": enrichment.get("labels", []),
@@ -130,14 +141,19 @@ def synchronize(
         text, bib_digest = _stable_read(bibtex, config.max_metadata_bytes)
         json_records, json_digest = _json_enrichment(json_path, config.max_metadata_bytes)
         try:
-            records = parse_bibtex(text, observed_at=now)
+            report = parse_bibtex_report(text, observed_at=now)
         except BibtexParseError as exc:
             raise PaperpileSyncError(str(exc)) from exc
+        records = report.records
+        skipped = {
+            "untitled_keys": tuple(report.untitled),
+            "conflict_keys": tuple(report.conflicts),
+        }
         digest = hashlib.sha256(
             (bib_digest + (json_digest or "") + repr(before_manifest)).encode()
         ).hexdigest()
         if previous and previous["digest"] == digest:
-            return SyncSummary("unchanged", digest[:12], records=len(records))
+            return SyncSummary("unchanged", digest[:12], records=len(records), **skipped)
         known = {
             (row["kind"], row["value"]): row["paperpile_work_id"]
             for row in cache.execute("SELECT * FROM paperpile_aliases")
@@ -145,7 +161,9 @@ def synchronize(
         prepared: list[tuple[str, dict, set[tuple[str, str]], list]] = []
         quarantined = 0
         for record in records:
-            payload = _record_payload(record, json_records.get(record.citation_key), now)
+            enrichment = json_records.get(record.citation_key)
+            record = _with_json_doi(record, enrichment)
+            payload = _record_payload(record, enrichment, now)
             locations = payload.pop("attachment_locators")
             attachments = []
             try:
@@ -181,6 +199,7 @@ def synchronize(
             attachments=attachment_count,
             orphans=len(set(before_manifest) - active_paths),
             quarantine=quarantined,
+            **skipped,
         )
     finally:
         cache.close()

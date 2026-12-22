@@ -24,12 +24,6 @@ def upgrade() -> None:
         "backlog_candidates",
         ["topic_entity_id", "target_identity"],
     )
-    # The application migration runner may supply the one Phase-1 target active
-    # at upgrade time.  A deployment without that mapping intentionally retains
-    # NULL: there is no per-row target data from which to infer one.  This remains
-    # one set-based update because the expected Phase-1 table is small; larger
-    # deployments should schedule this migration in a maintenance window rather
-    # than guess at a dialect-specific batching/online-index strategy here.
     target_identity = op.get_context().config.attributes.get("backlog_target_identity")
     if isinstance(target_identity, str) and target_identity:
         op.execute(

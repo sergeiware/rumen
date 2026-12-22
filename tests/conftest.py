@@ -7,6 +7,7 @@ helper to run Alembic migrations against an arbitrary connection.
 
 from __future__ import annotations
 
+import contextlib
 import os
 from collections.abc import Iterator
 from pathlib import Path
@@ -21,6 +22,14 @@ from rumen.db import engine as engine_mod
 from rumen.db.migrate import downgrade_to_base, upgrade_to_head
 
 __all__ = ["downgrade_to_base", "upgrade_to_head"]
+
+for _live_db_var in ("RUMEN_DB_DSN", "RUMEN_DB_SCHEMA"):
+    os.environ.pop(_live_db_var, None)
+
+with contextlib.suppress(ModuleNotFoundError):
+    from rumen.private_entry import apply_private_defaults
+
+    apply_private_defaults()
 
 
 @pytest.fixture(autouse=True)

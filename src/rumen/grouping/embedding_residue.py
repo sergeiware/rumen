@@ -11,30 +11,22 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.embeddings import decode_embedding
-from rumen.grouping.merge import attach_item
-from rumen.grouping.references import repoint_entity_references
-from rumen.models import (
-    FeedItem,
-    MergeCandidate,
-    TopicEntity,
-    topic_entity_not_fully_source_deleted,
-)
+from rumen.grouping.operations import GroupingOperations, ResidueDecision, ResidueEntity
 
 DEFAULT_TAU_HIGH = 0.92
 DEFAULT_TAU_LOW = 0.80
 
 
-def _identity_veto(a: TopicEntity, b: TopicEntity) -> bool:
+def _identity_veto(a: ResidueEntity, b: ResidueEntity) -> bool:
     """True if the two entities carry *different* stable IDs (a merge is forbidden)."""
     return bool(a.stable_id_value and b.stable_id_value and a.stable_id_value != b.stable_id_value)
 
 
 def _candidate_pairs(
-    embedded: list[tuple[TopicEntity, np.ndarray]], tau_low: float
+    embedded: list[tuple[ResidueEntity, np.ndarray]], tau_low: float
 ) -> list[tuple[float, int, int]]:
     """Return ``(sim, a_id, b_id)`` for every entity pair with cosine ≥ ``tau_low``, highest
     first, identity-vetoed pairs removed.
@@ -52,7 +44,7 @@ def _candidate_pairs(
     norms = np.linalg.norm(matrix, axis=1)
     safe = np.where(norms == 0.0, 1.0, norms)
     normed = matrix / safe[:, None]
-    sims = normed @ normed.T  # cosine for every pair
+    sims = normed @ normed.T
     iu, ju = np.triu_indices(n, k=1)
     selected = sims[iu, ju] >= tau_low
     pairs: list[tuple[float, int, int]] = []
@@ -65,18 +57,8 @@ def _candidate_pairs(
     return pairs
 
 
-def _is_non_duplicate(session: Session, a_id: int, b_id: int) -> bool:
-    lo, hi = sorted((a_id, b_id))
-    status = session.scalars(
-        select(MergeCandidate.status).where(
-            MergeCandidate.entity_a_id == lo, MergeCandidate.entity_b_id == hi
-        )
-    ).first()
-    return status == "rejected"
-
-
 def cluster_residue(
-    session: Session,
+    session: Session | GroupingOperations,
     *,
     tau_high: float = DEFAULT_TAU_HIGH,
     tau_low: float = DEFAULT_TAU_LOW,
@@ -90,81 +72,36 @@ def cluster_residue(
     residue pass is incrementally durable (design D-14); every write is a committed
     ``merge_log``/``merge_candidates`` row, so an interrupted pass keeps its progress.
     """
+    if isinstance(session, Session):
+        from rumen.storage import SqlAlchemyCurationStore
+
+        with SqlAlchemyCurationStore(session).grouping() as grouping_store:
+            return cluster_residue(
+                grouping_store,
+                tau_high=tau_high,
+                tau_low=tau_low,
+                commit_batch_size=commit_batch_size,
+                residue_window_days=residue_window_days,
+                now=now,
+            )
     if residue_window_days < 1:
         raise ValueError("residue_window_days must be positive")
     cutoff = (now or datetime.now(UTC)) - timedelta(days=residue_window_days)
-    entities = list(
-        session.scalars(
-            select(TopicEntity).where(
-                TopicEntity.stable_id_value.is_(None),
-                TopicEntity.earliest_seen >= cutoff,
-                topic_entity_not_fully_source_deleted(),
-            )
+    embedded = [
+        (entity, vector)
+        for entity in session.residue_group_entities(cutoff)
+        if (vector := decode_embedding(entity.embedding)) is not None
+    ]
+    decisions = [
+        ResidueDecision(
+            sim, a_id, b_id, True if sim >= tau_high else False if sim >= tau_low else None
         )
-    )
-    merged_away: set[int] = set()
+        for sim, a_id, b_id in _candidate_pairs(embedded, tau_low)
+    ]
     counts = {"embedding_merges": 0, "candidates": 0}
-
-    # Candidate pairs (cosine ≥ tau_low), highest-similarity first so the strongest merges
-    # win — built with one vectorized cosine, not an O(n²) Python loop.
-    embedded = [(e, decode_embedding(e.embedding)) for e in entities]
-    embedded = [(e, v) for e, v in embedded if v is not None]
-    pairs = _candidate_pairs(embedded, tau_low)
-
-    since_commit = 0
-    for sim, a_id, b_id in pairs:
-        if a_id in merged_away or b_id in merged_away:
-            continue
-        if _is_non_duplicate(session, a_id, b_id):
-            continue
-        if sim >= tau_high:
-            keep = session.get(TopicEntity, a_id)
-            drop = session.get(TopicEntity, b_id)
-            for item in list(
-                session.scalars(select(FeedItem).where(FeedItem.topic_entity_id == b_id))
-            ):
-                # attach_item() already calls recompute_entity() (project_facets=True) for
-                # every item it moves, re-querying keep's full constituent set fresh from the
-                # DB each time — the last call in this loop already reflects every absorbed
-                # item. A further recompute_entity(keep) call here would re-run
-                # _project_facet_survivorship() a second time before that last call's insert is
-                # flushed and double-write it (same failure shape as the group_pending() bug
-                # this pattern mirrors) — do not add one back.
-                attach_item(
-                    session,
-                    keep,
-                    item,
-                    method="embedding",
-                    confidence=sim,
-                    evidence={"cosine": sim},
-                )
-            repoint_entity_references(session, keep, drop)
-            merged_away.add(b_id)
-            session.delete(drop)
-            session.flush()
-            counts["embedding_merges"] += 1
-            since_commit += 1
-        elif sim >= tau_low:
-            lo, hi = sorted((a_id, b_id))
-            candidate_exists = session.scalars(
-                select(MergeCandidate).where(
-                    MergeCandidate.entity_a_id == lo, MergeCandidate.entity_b_id == hi
-                )
-            ).first()
-            if candidate_exists is None:
-                session.add(
-                    MergeCandidate(
-                        entity_a_id=lo,
-                        entity_b_id=hi,
-                        similarity=sim,
-                        reason="embedding_band",
-                        status="pending",
-                    )
-                )
-                counts["candidates"] += 1
-                since_commit += 1
-        if since_commit >= commit_batch_size:
-            session.commit()
-            since_commit = 0
-    session.commit()
+    offset: int | None = 0
+    while offset is not None:
+        offset, absorbed, queued = session.apply_residue_batch(decisions, offset, commit_batch_size)
+        counts["embedding_merges"] += absorbed
+        counts["candidates"] += queued
     return counts

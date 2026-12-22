@@ -70,8 +70,6 @@ def test_given_provider_outage_after_expiry_when_maintenance_runs_then_records_f
     session,
 ) -> None:
     item = _item("t3_old", datetime.now(UTC) - timedelta(hours=49))
-    # A still-retained (non-expired) item is required so the revalidation call actually
-    # runs after the expiry purge -- an all-expired queue never reaches the gateway.
     live = _item("t3_live", datetime.now(UTC) - timedelta(hours=1))
     session.add_all([item, live])
     session.commit()

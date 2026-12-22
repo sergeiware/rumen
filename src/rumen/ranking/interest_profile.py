@@ -8,13 +8,11 @@ toward the item (``c ← α·x + (1−α)·c``); ``−1`` pushes it away at the 
 from __future__ import annotations
 
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from rumen.embeddings import EMBEDDING_DIM, decode_embedding, encode_embedding
-from rumen.models import FeedItem, InterestProfileRow
+from rumen.embeddings import EMBEDDING_DIM
 
-DEFAULT_ALPHA = 0.1  # EMA learning rate (design D-2; parameter research)
+DEFAULT_ALPHA = 0.1
 
 
 def _normalize(vec: np.ndarray) -> np.ndarray:
@@ -54,24 +52,6 @@ class InterestProfile:
 
 def load_or_seed_profile(session: Session) -> InterestProfile:
     """Load the global profile, or seed and persist it from embedded bookmarks."""
-    rows = list(session.scalars(select(InterestProfileRow)))
-    if len(rows) > 1:
-        raise RuntimeError("interest_profiles must contain exactly one row")
-    if rows:
-        row = rows[0]
-        return InterestProfile(decode_embedding(row.centroid), alpha=row.alpha)
+    from rumen.storage import SqlAlchemyCurationStore
 
-    vectors = [
-        vector
-        for blob in session.scalars(
-            select(FeedItem.embedding).where(
-                FeedItem.source == "bookmarks", FeedItem.embedding.is_not(None)
-            )
-        )
-        if (vector := decode_embedding(blob)) is not None
-    ]
-    profile = InterestProfile.seed_from(vectors)
-    session.add(
-        InterestProfileRow(centroid=encode_embedding(profile.centroid), alpha=profile.alpha)
-    )
-    return profile
+    return SqlAlchemyCurationStore(session).load_or_seed_profile()

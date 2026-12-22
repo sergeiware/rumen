@@ -27,6 +27,7 @@ class PaperRecord:
     identifiers: dict[str, str]
     abstract: str | None = None
     url: str | None = None
+    venue: str | None = None
 
 
 _ENTRY = re.compile(r"@(?!comment|preamble|string)([\w-]+)\s*\{\s*([^,\s]+)\s*,", re.I)
@@ -35,6 +36,14 @@ _IDENTIFIER_FIELDS = {"doi": "doi", "pmid": "pmid", "arxiv": "arxiv", "isbn": "i
 
 def _clean(value: str) -> str:
     return " ".join(unicodedata.normalize("NFKC", value).replace("{", "").replace("}", "").split())
+
+
+def _venue(fields: dict) -> str | None:
+    for name in ("journal", "booktitle"):
+        value = _clean(fields.get(name, ""))
+        if value:
+            return value
+    return None
 
 
 def _body_at(text: str, offset: int) -> tuple[str, int]:
@@ -111,10 +120,35 @@ def _date(fields: dict[str, str], observed_at: datetime) -> tuple[datetime, str]
     return observed_at, "observed"
 
 
+SKIP_CEILING = 0.01
+
+
+@dataclass(frozen=True, slots=True)
+class BibtexReport:
+    records: list[PaperRecord]
+    untitled: list[str]
+    conflicts: list[str]
+    entry_count: int
+
+
 def parse_bibtex(text: str, *, observed_at: datetime) -> list[PaperRecord]:
-    """Parse a complete export, rejecting duplicate keys and strong-id conflicts."""
+    """Parse a complete export strictly: any untitled entry or duplicate key is an error."""
+    report = parse_bibtex_report(text, observed_at=observed_at)
+    if report.untitled:
+        raise BibtexParseError("missing title at record index")
+    if report.conflicts:
+        raise BibtexParseError("duplicate citation key at record index")
+    return report.records
+
+
+def parse_bibtex_report(text: str, *, observed_at: datetime) -> BibtexReport:
+    """Parse an export, skipping untitled entries and conflicting duplicate keys within a ceiling."""
     observed_at = observed_at.astimezone(UTC)
     entries: list[PaperRecord] = []
+    untitled: list[str] = []
+    conflicts: list[str] = []
+    fields_by_key: dict[str, dict[str, str]] = {}
+    entry_count = 0
     macros: dict[str, str] = {}
     for macro in re.finditer(r'@string\s*\{\s*([\w-]+)\s*=\s*[\{"]([^\}"]+)[\}"]\s*\}', text, re.I):
         macros[macro.group(1).lower()] = _clean(macro.group(2))
@@ -124,12 +158,16 @@ def parse_bibtex(text: str, *, observed_at: datetime) -> list[PaperRecord]:
     while match := _ENTRY.search(text, cursor):
         key = _clean(match.group(2))
         body, cursor = _body_at(text, match.end())
-        if key in seen_keys:
-            raise BibtexParseError("duplicate citation key at record index")
+        entry_count += 1
         fields = _fields(body, macros)
+        if key in seen_keys:
+            if fields != fields_by_key[key]:
+                conflicts.append(key)
+            continue
         title = _clean(fields.get("title", ""))
         if not title:
-            raise BibtexParseError("missing title at record index")
+            untitled.append(key)
+            continue
         identifiers = {
             target: _clean(fields[source]).lower() if target == "doi" else _clean(fields[source])
             for source, target in _IDENTIFIER_FIELDS.items()
@@ -154,9 +192,16 @@ def parse_bibtex(text: str, *, observed_at: datetime) -> list[PaperRecord]:
                 identifiers=identifiers,
                 abstract=_clean(fields["abstract"]) if fields.get("abstract") else None,
                 url=fields.get("url"),
+                venue=_venue(fields),
             )
         )
         seen_keys.add(key)
+        fields_by_key[key] = fields
     if not entries or text[cursor:].strip():
         raise BibtexParseError("malformed or empty BibTeX input")
-    return entries
+    if len(untitled) + len(conflicts) > SKIP_CEILING * entry_count:
+        raise BibtexParseError(
+            f"skipped entries exceed ceiling: untitled={len(untitled)} "
+            f"conflicts={len(conflicts)} entries={entry_count}"
+        )
+    return BibtexReport(entries, untitled, conflicts, entry_count)

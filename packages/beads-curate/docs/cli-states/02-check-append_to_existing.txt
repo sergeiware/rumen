@@ -1,0 +1,44 @@
+$ python -m beads_curate check --json --item $SCRATCH/item-append_to_existing.json --beads-dir $SCRATCH/store
+exit code: 3
+--- stdout
+{
+  "schema": "curation-check/1",
+  "verdict": "append_to_existing",
+  "reason": "exact_url_duplicate",
+  "duplicate_of": {
+    "store": "PRB",
+    "key": "PRB-78e"
+  },
+  "findings": [
+    {
+      "kind": "exact_url_duplicate",
+      "target": {
+        "store": "PRB",
+        "key": "PRB-78e"
+      },
+      "score": 1.0,
+      "detail": "same canonical source URL"
+    },
+    {
+      "kind": "exact_url_duplicate",
+      "target": {
+        "store": "PRB",
+        "key": "PRB-l6d"
+      },
+      "score": 1.0,
+      "detail": "same canonical source URL"
+    },
+    {
+      "kind": "missing_sections",
+      "target": null,
+      "score": null,
+      "detail": "missing: Acceptance Criteria"
+    }
+  ],
+  "inventory": {
+    "store": "PRB",
+    "checked_at": "2026-12-14T14:08:44.678613Z",
+    "complete": true
+  }
+}
+--- stderr

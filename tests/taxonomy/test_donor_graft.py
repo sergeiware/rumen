@@ -62,8 +62,6 @@ def test_donor_graft_when_spliced_then_preserves_hierarchy_and_records_broad_mat
 
 
 def test_donor_graft_when_schemes_overlap_then_keeps_two_concepts_and_crosswalk(session) -> None:
-    # Baseline after migration (which seeds 5 T-14 topic-spine concepts) so the
-    # assertion is a delta, not an absolute count -- robust to future seed changes.
     baseline_concepts = session.execute(text("SELECT count(*) FROM skos_concepts")).scalar_one()
     openalex_record = json.loads((_FIXTURES / "openalex_machine_learning_subset.json").read_text())
     arxiv_code, arxiv_label = (

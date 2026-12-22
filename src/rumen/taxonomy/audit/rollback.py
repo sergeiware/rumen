@@ -15,6 +15,20 @@ def rollback_revision(
     audit_run_id: str,
     actor: str = "system:taxonomy-audit",
 ) -> TaxonomyRevision:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return SqlAlchemyCurationStore(session).legacy_rollback_revision(
+        revision_id, audit_run_id=audit_run_id, actor=actor
+    )
+
+
+def _rollback_revision(
+    session: Session,
+    revision_id: int,
+    *,
+    audit_run_id: str,
+    actor: str = "system:taxonomy-audit",
+) -> TaxonomyRevision:
     """Restore an edit's exact pre-state and record the rollback as a new revision."""
     original = session.get(TaxonomyRevision, revision_id)
     if original is None:

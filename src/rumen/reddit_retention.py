@@ -21,41 +21,39 @@ from rumen.models import (
     DigestEntity,
     DroppedItem,
     FeedItem,
-    FeedRun,
     ItemConcept,
     SourceMaintenanceRun,
     TopicEntity,
 )
+from rumen.source_maintenance import MaintenanceOperations
+from rumen.storage import SqlAlchemyCurationStore
 
-# Every direct and transitive FK needs a reviewed policy before any purge writes.
-# Human reviews with free text, snapshots or undo images cannot safely outlive the
-# retained content. Delete that local history, including accepted decisions; this
-# does not change external tasks. Numeric feedback can survive on a live entity.
 PURGE_REFERENCE_POLICIES = {
     ("feed_items", "topic_entity_id"): "recompute",
-    ("merge_log", "feed_item_id"): "delete",  # May contain copied match evidence.
+    ("merge_log", "feed_item_id"): "delete",
     ("merge_log", "topic_entity_id"): "delete",
-    ("feed_feedback", "topic_entity_id"): "delete_orphan",  # Content-free rating.
-    ("digest_entities", "topic_entity_id"): "digests",  # Delete copied digest text too.
+    ("feed_feedback", "topic_entity_id"): "delete_orphan",
+    ("digest_entities", "topic_entity_id"): "digests",
     ("digest_entities", "digest_id"): "delete",
-    ("merge_candidates", "entity_a_id"): "delete",  # Free-text review reason.
+    ("merge_candidates", "entity_a_id"): "delete",
     ("merge_candidates", "entity_b_id"): "delete",
-    ("backlog_mapping_reviews", "topic_entity_id"): "delete",  # Decision inputs/errors.
-    ("backlog_candidates", "topic_entity_id"): "candidates",  # Whole snapshot family.
+    ("backlog_mapping_reviews", "topic_entity_id"): "delete",
+    ("backlog_candidates", "topic_entity_id"): "candidates",
     ("backlog_candidates", "digest_id"): "candidates",
-    ("backlog_candidate_evidence", "feed_item_id"): "candidates",  # Excerpts taint parent.
+    ("backlog_candidate_evidence", "feed_item_id"): "candidates",
     ("backlog_candidate_evidence", "candidate_id"): "delete",
-    ("backlog_task_matches", "candidate_id"): "delete",  # Titles and match evidence.
-    ("backlog_candidate_recommendations", "candidate_id"): "delete",  # Rationale.
-    ("backlog_candidate_dispositions", "target_candidate_id"): "delete",  # Undo images.
-    ("backlog_candidate_task_links", "origin_candidate_id"): "delete",  # Observed titles.
+    ("backlog_task_matches", "candidate_id"): "delete",
+    ("backlog_candidate_recommendations", "candidate_id"): "delete",
+    ("backlog_candidate_dispositions", "target_candidate_id"): "delete",
+    ("backlog_candidate_task_links", "origin_candidate_id"): "delete",
     ("backlog_candidate_task_links", "last_reconciled_candidate_id"): "delete",
-    ("backlog_candidate_promotions", "candidate_id"): "delete",  # Payloads and receipts.
-    ("backlog_candidates", "superseded_by_candidate_id"): "null",  # Content-free links.
+    ("backlog_candidate_promotions", "candidate_id"): "delete",
+    ("backlog_candidates", "superseded_by_candidate_id"): "null",
     ("backlog_candidates", "merge_target_candidate_id"): "null",
-    ("youtube_video_states", "feed_item_id"): "delete",  # Required owning pointer.
-    ("youtube_video_states", "transcript_feed_item_id"): "null",  # No transcript text.
-    ("classification_corrections", "supersedes"): "null",  # Content-free history link.
+    ("youtube_video_states", "feed_item_id"): "delete",
+    ("youtube_video_states", "transcript_feed_item_id"): "null",
+    ("graph_observations", "pointer_id"): "delete",
+    ("classification_corrections", "supersedes"): "null",
 }
 
 
@@ -93,7 +91,6 @@ def _purge_references(session, columns, target, ids, *, orphan_ids=()):
             session.execute(update(model).where(column.in_(ids)).values({column.name: None}))
         elif policy == "delete_orphan":
             session.execute(delete(model).where(column.in_(orphan_ids)))
-        # Snapshot families, digests and entity survivorship are handled below.
 
 
 def _purge_candidates(session, columns, item_ids, entity_ids, digest_ids):
@@ -112,7 +109,6 @@ def _purge_candidates(session, columns, item_ids, entity_ids, digest_ids):
     )
     if not fingerprints:
         return
-    # Superseded revisions share snapshots even when their entity/digest FK is NULL.
     candidate_ids = set(
         session.scalars(
             select(BacklogCandidate.id).where(BacklogCandidate.fingerprint.in_(fingerprints))
@@ -128,8 +124,6 @@ def _purge_candidates(session, columns, item_ids, entity_ids, digest_ids):
             or snapshot_keys.intersection(frame.postimage)
         ):
             history_fingerprints.add(frame.fingerprint)
-    # Controls may have no FK at all. Remove the whole affected undo/redo stack so
-    # neither copied content nor an invalid restorable preimage remains.
     session.execute(
         delete(BacklogCandidateDisposition).where(
             BacklogCandidateDisposition.fingerprint.in_(history_fingerprints)
@@ -180,129 +174,104 @@ class RedditRetentionMaintainer:
         return f"reddit:{self.settings.profile}"
 
     def maintain(self, session: Session) -> SourceMaintenanceRun:
-        run = SourceMaintenanceRun(source=self.source_name(), started_at=_now(), status="running")
-        session.add(run)
-        session.flush()
+        store = SqlAlchemyCurationStore(session)
+        self.maintain_source(store)
+        return store.legacy_maintenance_run()
+
+    def maintain_source(self, store: MaintenanceOperations) -> str:
+        source = self.source_name()
+        run_id = store.start_source_maintenance(source, _now())
         reasons: Counter[str] = Counter()
+        expired = 0
         try:
-            expired = list(
-                session.scalars(
-                    select(FeedItem).where(
-                        FeedItem.source == self.source_name(),
-                        FeedItem.published_at
-                        < _now() - timedelta(hours=self.settings.retention_hours),
-                    )
-                )
+            expired = store.purge_expired_reddit(
+                source, _now() - timedelta(hours=self.settings.retention_hours)
             )
-            self._purge(session, expired)
-            reasons["expired"] += len(expired)
-            session.commit()  # expiry is a compliance action even when provider is down.
-            retained = list(
-                session.scalars(select(FeedItem).where(FeedItem.source == self.source_name()))
-            )
-            run.items_checked = len(retained)
+            reasons["expired"] += expired
+            retained = store.reddit_revalidation_ids(source)
             response = [
                 obj
                 for start in range(0, len(retained), 100)
                 for obj in self.gateway.revalidate(
-                    [item.source_id for item in retained[start : start + 100]]
+                    [source_id for _, source_id in retained[start : start + 100]]
                 )
             ]
             returned = {getattr(obj, "name", None): obj for obj in response}
             removed = [
-                item
-                for item in retained
-                if item.source_id not in returned or _removed(returned[item.source_id])
+                (item_id, source_id)
+                for item_id, source_id in retained
+                if source_id not in returned or _removed(returned[source_id])
             ]
-            reasons["missing"] += sum(item.source_id not in returned for item in removed)
-            reasons["removed"] += sum(item.source_id in returned for item in removed)
-            self._purge(session, removed)
-            run.items_purged = len(expired) + len(removed)
-            run.reason_counts = dict(reasons)
-            run.status = "completed"
-            run.completed_at = _now()
-            session.commit()
+            reasons["missing"] += sum(source_id not in returned for _, source_id in removed)
+            reasons["removed"] += sum(source_id in returned for _, source_id in removed)
+            store.finish_reddit_maintenance(
+                run_id,
+                [item_id for item_id, _ in removed],
+                len(retained),
+                expired,
+                dict(reasons),
+                _now(),
+            )
         except Exception:
-            session.rollback()
-            # Avoid provider payloads or credentials in durable errors.
-            run = session.get(SourceMaintenanceRun, run.id)
-            if run is None:
+            if not store.fail_reddit_maintenance(run_id, expired, dict(reasons), _now()):
                 raise
-            run.status = "failed"
-            run.completed_at = _now()
-            run.items_purged = len(expired) if "expired" in locals() else 0
-            run.reason_counts = dict(reasons)
-            run.error_message = "Reddit lifecycle maintenance failed"
-            session.commit()
-        return run
+            return "failed"
+        return "completed"
 
     def terminate(self, session: Session) -> int:
-        items = list(session.scalars(select(FeedItem).where(FeedItem.source == self.source_name())))
-        self._purge(session, items)
-        session.execute(delete(DroppedItem).where(DroppedItem.source == self.source_name()))
-        session.execute(delete(FeedRun).where(FeedRun.source == self.source_name()))
-        session.execute(
-            delete(SourceMaintenanceRun).where(SourceMaintenanceRun.source == self.source_name())
-        )
-        session.commit()
-        return len(items)
+        return SqlAlchemyCurationStore(session).terminate_reddit_source(self.source_name())
 
-    @staticmethod
-    def _purge(session: Session, items: list[FeedItem]) -> None:
-        if not items:
-            return
-        columns = _purge_reference_columns()
-        item_ids = [item.id for item in items]
-        entity_ids = {item.topic_entity_id for item in items if item.topic_entity_id is not None}
-        surviving_entities = set(
-            session.scalars(
-                select(FeedItem.topic_entity_id).where(
-                    FeedItem.topic_entity_id.in_(entity_ids), FeedItem.id.not_in(item_ids)
-                )
+
+def _purge_items(session: Session, items: list[FeedItem]) -> None:
+    if not items:
+        return
+    columns = _purge_reference_columns()
+    item_ids = [item.id for item in items]
+    entity_ids = {item.topic_entity_id for item in items if item.topic_entity_id is not None}
+    surviving_entities = set(
+        session.scalars(
+            select(FeedItem.topic_entity_id).where(
+                FeedItem.topic_entity_id.in_(entity_ids), FeedItem.id.not_in(item_ids)
             )
         )
-        orphan_ids = entity_ids - surviving_entities
-        digest_ids = (
-            session.scalars(
-                select(DigestEntity.digest_id).where(DigestEntity.topic_entity_id.in_(entity_ids))
-            ).all()
-            if entity_ids
-            else []
+    )
+    orphan_ids = entity_ids - surviving_entities
+    digest_ids = (
+        session.scalars(
+            select(DigestEntity.digest_id).where(DigestEntity.topic_entity_id.in_(entity_ids))
+        ).all()
+        if entity_ids
+        else []
+    )
+    _purge_candidates(session, columns, item_ids, entity_ids, digest_ids)
+    _purge_classifications(session, columns, "feed_items", item_ids)
+    _purge_classifications(session, columns, "topic_entities", entity_ids, concepts=False)
+    session.execute(
+        delete(ItemConcept).where(
+            ItemConcept.item_table == "topic_entities", ItemConcept.item_id.in_(orphan_ids)
         )
-        _purge_candidates(session, columns, item_ids, entity_ids, digest_ids)
-        _purge_classifications(session, columns, "feed_items", item_ids)
-        # Review rationale/context may quote the removed item even on a live entity.
-        _purge_classifications(session, columns, "topic_entities", entity_ids, concepts=False)
-        session.execute(
-            delete(ItemConcept).where(
-                ItemConcept.item_table == "topic_entities", ItemConcept.item_id.in_(orphan_ids)
-            )
+    )
+    _purge_references(session, columns, FeedItem.__table__, item_ids)
+    _purge_references(session, columns, TopicEntity.__table__, entity_ids, orphan_ids=orphan_ids)
+    if digest_ids:
+        _purge_references(session, columns, Digest.__table__, digest_ids)
+        session.execute(delete(Digest).where(Digest.id.in_(digest_ids)))
+    session.execute(
+        delete(DroppedItem).where(
+            DroppedItem.source == items[0].source,
+            DroppedItem.source_id.in_([item.source_id for item in items]),
         )
-        _purge_references(session, columns, FeedItem.__table__, item_ids)
-        _purge_references(
-            session, columns, TopicEntity.__table__, entity_ids, orphan_ids=orphan_ids
+    )
+    session.execute(delete(FeedItem).where(FeedItem.id.in_(item_ids)))
+    session.flush()
+    for entity_id in entity_ids:
+        entity = session.get(TopicEntity, entity_id)
+        survivors = list(
+            session.scalars(select(FeedItem).where(FeedItem.topic_entity_id == entity_id))
         )
-        # A digest can contain copied text, so any digest associated with changed entities is unsafe.
-        if digest_ids:
-            _purge_references(session, columns, Digest.__table__, digest_ids)
-            session.execute(delete(Digest).where(Digest.id.in_(digest_ids)))
-        session.execute(
-            delete(DroppedItem).where(
-                DroppedItem.source == items[0].source,
-                DroppedItem.source_id.in_([item.source_id for item in items]),
-            )
-        )
-        session.execute(delete(FeedItem).where(FeedItem.id.in_(item_ids)))
-        session.flush()
-        for entity_id in entity_ids:
-            entity = session.get(TopicEntity, entity_id)
-            survivors = list(
-                session.scalars(select(FeedItem).where(FeedItem.topic_entity_id == entity_id))
-            )
-            if survivors:
-                # A cached display title can quote a purged constituent.
-                entity.display_title = None
-                recompute_entity(session, entity, items=survivors)
-                entity.rank_position = None
-                continue
-            session.delete(entity)
+        if survivors:
+            entity.display_title = None
+            recompute_entity(session, entity, items=survivors)
+            entity.rank_position = None
+            continue
+        session.delete(entity)

@@ -98,3 +98,49 @@ def test_given_reddit_source_config_when_loading_then_builds_reddit_adapter(
     assert isinstance(adapter, RedditSavedAdapter)
     assert adapter.db_path == "/operator/reddit-saved.db"
     assert adapter.staleness_threshold == timedelta(hours=24)
+
+
+def test_given_reddit_upvoted_source_config_when_loading_then_reads_the_upvoted_table(
+    tmp_path: Path, monkeypatch
+) -> None:
+    db = tmp_path / "reddit.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE reddit_upvoted_items (
+                fullname TEXT PRIMARY KEY, kind TEXT, title TEXT, body TEXT, author TEXT,
+                permalink TEXT, created_at TEXT, subreddit TEXT, synced_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            "INSERT INTO reddit_upvoted_items VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                "t3_up",
+                "t3",
+                "Liked",
+                "",
+                "bob",
+                "/r/test/c/up/",
+                "2026-08-01T00:00:00+00:00",
+                "test",
+                "2026-09-01T00:00:00+00:00",
+            ),
+        )
+    config_path = tmp_path / "config.json"
+    config_path.write_text(
+        json.dumps(
+            {
+                "classifier_escalation_alarm_threshold": 0.25,
+                "sources": [{"type": "reddit_upvoted", "host": "main-desktop", "db_path": str(db)}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("AI_HOST", "main-desktop")
+
+    [adapter] = load_config(config_path).adapters
+    [item] = adapter.fetch_new(None)
+
+    assert adapter.source_name() == "reddit_upvoted"
+    assert (item.source, item.source_id) == ("reddit_upvoted", "t3_up")

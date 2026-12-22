@@ -1,0 +1,16 @@
+schema_version = 1
+
+[plugin]
+name = "graze"
+version = "0.1.0"
+description = "Prompt-driven modular social and web explorer (Twitter/X, Reddit, Google News, HN, RSS, Bluesky)"
+license = "MIT"
+
+[surfaces]
+enabled = ["claude-code", "codex", "gemini"]
+planned = ["pi-cli", "gemini-app", "claude-app", "chatgpt-app"]
+
+[components]
+skills = ["skills/graze/SKILL.md"]
+servers = ["servers/graze/server.toml"]
+hooks = []
