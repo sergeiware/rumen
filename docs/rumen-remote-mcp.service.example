@@ -1,0 +1,18 @@
+[Unit]
+Description=Rumen owner-only MCP search
+After=network.target
+
+[Service]
+Type=simple
+Environment=RUMEN_CONFIG=%h/.config/rumen/config.local.json
+Environment=RUMEN_REMOTE_MCP_ORIGIN=https://mcp.example.invalid
+Environment=RUMEN_REMOTE_MCP_PORT=8791
+EnvironmentFile=-%h/.config/rumen/remote-mcp.env
+ExecStart=%h/.local/rumen/bin/python -m rumen.remote_mcp
+UMask=0077
+NoNewPrivileges=yes
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

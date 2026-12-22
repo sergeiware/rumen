@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "Rumen Reading List",
+  "version": "1.0.0",
+  "description": "Delivers Chrome Reading List snapshots to a local Rumen host.",
+  "minimum_chrome_version": "120",
+  "permissions": [
+    "alarms",
+    "nativeMessaging",
+    "readingList",
+    "storage"
+  ],
+  "background": {
+    "service_worker": "service_worker.js",
+    "type": "module"
+  }
+}

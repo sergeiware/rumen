@@ -14,6 +14,7 @@ from graze.sources.base import (
     extract_github_repos,
     extract_urls,
 )
+from graze.ui_map import InterfaceDriftError, UIMap, prune_axtree
 
 SUPPORTED_OPERATIONS = frozenset(
     {"HomeTimeline", "SearchTimeline", "TweetDetail", "Bookmarks", "Following"}
@@ -268,9 +269,11 @@ class TwitterAdapter:
         *,
         driver: Any | None = None,
         profile_id: str = "",
+        ui_map: UIMap | None = None,
     ) -> None:
         self._driver = driver
         self._profile_id = profile_id
+        self._ui_map = ui_map or UIMap()
 
     def parse_graphql_payload(
         self,
@@ -365,6 +368,38 @@ class TwitterAdapter:
             return await self._driver.navigate_and_capture(url, operations=operations)
         return []
 
+    async def _check_interface_drift(self, *, intent: str, page_url: str) -> None:
+        if self._driver is None:
+            return
+        query_selector = getattr(self._driver, "query_selector", None)
+        get_axtree = getattr(self._driver, "get_axtree", None)
+        if query_selector is None or get_axtree is None:
+            return
+        resolution = await self._ui_map.resolve(
+            intent,
+            query_selector=query_selector,
+            get_axtree=get_axtree,
+        )
+        if resolution.found:
+            return
+        raw_tree = await get_axtree()
+        pruned_tree = prune_axtree(raw_tree)
+        screenshot_bytes: bytes | None = None
+        capture_screenshot = getattr(self._driver, "capture_screenshot", None)
+        if capture_screenshot is not None:
+            raw_shot = await capture_screenshot()
+            if isinstance(raw_shot, bytes) and raw_shot:
+                screenshot_bytes = raw_shot
+        raise InterfaceDriftError(
+            source=self.source_name,
+            intent=intent,
+            reason=f"Interface drift detected for {self.source_name} intent '{intent}'",
+            axtree=pruned_tree,
+            screenshot_bytes=screenshot_bytes,
+            page_url=page_url,
+            metadata={"profile_id": self._profile_id},
+        )
+
     async def fetch_feed(
         self,
         *,
@@ -373,11 +408,14 @@ class TwitterAdapter:
         payloads: list[dict[str, Any]] | None = None,
         **kwargs: Any,
     ) -> list[SourceItem]:
+        feed_url = "https://x.com/home"
         captured = (
             payloads
             if payloads is not None
-            else await self._capture("https://x.com/home", ("HomeTimeline", "Bookmarks"))
+            else await self._capture(feed_url, ("HomeTimeline", "Bookmarks"))
         )
+        if payloads is None and not captured:
+            await self._check_interface_drift(intent="tweet_article", page_url=feed_url)
         items: list[SourceItem] = []
         seen: set[str] = set()
         for payload in captured:
@@ -404,6 +442,8 @@ class TwitterAdapter:
             if payloads is not None
             else await self._capture(search_url, ("SearchTimeline",))
         )
+        if payloads is None and not captured:
+            await self._check_interface_drift(intent="search_input", page_url=search_url)
         items: list[SourceItem] = []
         seen: set[str] = set()
         for payload in captured:
@@ -427,6 +467,8 @@ class TwitterAdapter:
         captured = (
             payloads if payloads is not None else await self._capture(thread_url, ("TweetDetail",))
         )
+        if payloads is None and not captured:
+            await self._check_interface_drift(intent="tweet_article", page_url=thread_url)
         items: list[SourceItem] = []
         seen: set[str] = set()
         for payload in captured:

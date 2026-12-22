@@ -1,0 +1,8 @@
+serving_hosts = ["localhost"]
+identity_header = "X-Forwarded-User"
+allowed_logins_file = "~/.config/rumen/sources-api-logins.toml"
+short_link_hosts = ["t.co", "bit.ly", "buff.ly", "ow.ly", "tinyurl.com", "dlvr.it", "lnkd.in", "is.gd"]
+neutral_x_label = "x:saved"
+page_limit_max = 100
+excerpt_chars = 2000
+egress_body_max_bytes = 2097152

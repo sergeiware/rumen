@@ -6,6 +6,26 @@ db_path = "~/.local/share/graze/graze.db"
 diagnostics_dir = "~/.local/state/graze/diagnostics"
 ui_map_path = "~/.local/state/graze/ui_map.json"
 
+[storage]
+backend = "sqlite"
+fallback = "sqlite"
+replay_on_connect = true
+
+[storage.sqlite]
+path = "~/.local/share/graze/graze.db"
+
+[storage.postgres]
+dsn_env = "GRAZE_DATABASE_URL"
+schema = "graze"
+connect_timeout_seconds = 5
+
+[storage.postgres.projection]
+enabled = false
+schema = ""
+table = ""
+conflict_columns = ["source", "source_id"]
+source_prefix = "graze:"
+
 [pacing]
 read_delay_mean_s = 5.0
 read_delay_sigma = 0.45

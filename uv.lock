@@ -625,12 +625,16 @@ cdp = [
 ]
 dev = [
     { name = "mcp" },
+    { name = "psycopg", extra = ["binary"] },
     { name = "pytest" },
     { name = "ruff" },
     { name = "websockets" },
 ]
 mcp = [
     { name = "mcp" },
+]
+postgres = [
+    { name = "psycopg", extra = ["binary"] },
 ]
 web = [
     { name = "patchright" },
@@ -639,16 +643,17 @@ web = [
 [package.metadata]
 requires-dist = [
     { name = "feedparser", specifier = ">=6.0.14" },
-    { name = "graze", extras = ["cdp", "mcp"], marker = "extra == 'dev'", editable = "packages/graze" },
+    { name = "graze", extras = ["cdp", "mcp", "postgres"], marker = "extra == 'dev'", editable = "packages/graze" },
     { name = "httpx", specifier = ">=0.28" },
     { name = "mcp", marker = "extra == 'mcp'", specifier = ">=2.0.0" },
     { name = "patchright", marker = "extra == 'web'", specifier = ">=1.50" },
+    { name = "psycopg", extras = ["binary"], marker = "extra == 'postgres'", specifier = ">=3.2" },
     { name = "pydantic", specifier = ">=2.10" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.14.0" },
     { name = "websockets", marker = "extra == 'cdp'", specifier = ">=14.0" },
 ]
-provides-extras = ["cdp", "mcp", "web", "dev"]
+provides-extras = ["cdp", "mcp", "postgres", "web", "dev"]
 
 [[package]]
 name = "greenlet"

@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Rumen Chrome Reading List snapshot",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "snapshotId", "items"],
+  "properties": {
+    "schemaVersion": {"const": 1},
+    "snapshotId": {"type": "string", "minLength": 1},
+    "items": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["url", "title", "hasBeenRead", "creationTime", "lastUpdateTime"],
+        "properties": {
+          "url": {"type": "string", "minLength": 1},
+          "title": {"type": "string"},
+          "hasBeenRead": {"type": "boolean"},
+          "creationTime": {"type": "integer", "minimum": 0},
+          "lastUpdateTime": {"type": "integer", "minimum": 0}
+        }
+      }
+    }
+  }
+}
