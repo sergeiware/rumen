@@ -342,6 +342,10 @@ for setup, tests, pull-request expectations, and the public/private boundary.
 The public repository history begins at a clean root commit. The release policy is
 that private pre-launch history will not be published.
 
+rumen is developed alongside a private codebase that runs ahead of it. Features,
+such as a web dashboard, move here as they are made ready for public use. This
+README describes only what this repository contains.
+
 ## License
 
 rumen is licensed under the [MIT License](LICENSE).
