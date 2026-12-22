@@ -26,14 +26,15 @@ from graze.patterns.topics import (
 from graze.redaction import Redactor
 from graze.sinks.email_digest import EmailDigestCompiler
 from graze.sinks.substack_digest import SubstackDraftCompiler
-from graze.sources.base import SourceAdapter, SourceItem
+from graze.sources.base import ProfileSummary, SourceAdapter, SourceItem
 from graze.sources.bluesky import BlueskyAdapter
 from graze.sources.google_news import GoogleNewsAdapter
 from graze.sources.hacker_news import HackerNewsAdapter
 from graze.sources.reddit import RedditAdapter
 from graze.sources.rss import RssAdapter
-from graze.store import GrazeStore
+from graze.store import StorageBackend, open_storage_backend
 from graze.triage import TriageAgent
+from graze.ui_map import InterfaceDriftError
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -86,6 +87,62 @@ def _pattern_for_config(cfg: PatternConfig) -> ExplorationPattern:
     return BreadthPattern()
 
 
+class _PacedSourceAdapter:
+    """Wraps a SourceAdapter so every read enforces circuit breaker and rolling 24h read budget."""
+
+    def __init__(
+        self,
+        adapter: SourceAdapter,
+        *,
+        pacing: PacingController,
+        profile_id: str,
+    ) -> None:
+        self._adapter = adapter
+        self._pacing = pacing
+        self._profile_id = profile_id
+        self.source_name = adapter.source_name
+
+    async def fetch_feed(
+        self,
+        *,
+        limit: int = 50,
+        cursor: str | None = None,
+        **kwargs: Any,
+    ) -> list[SourceItem]:
+        await self._pacing.wait_before_action(self._profile_id, "read")
+        return await self._adapter.fetch_feed(limit=limit, cursor=cursor, **kwargs)
+
+    async def search(
+        self,
+        query: str,
+        *,
+        limit: int = 50,
+        **kwargs: Any,
+    ) -> list[SourceItem]:
+        await self._pacing.wait_before_action(self._profile_id, "read")
+        return await self._adapter.search(query, limit=limit, **kwargs)
+
+    async def fetch_thread(
+        self,
+        item_id: str,
+        *,
+        limit: int = 50,
+        **kwargs: Any,
+    ) -> list[SourceItem]:
+        await self._pacing.wait_before_action(self._profile_id, "read")
+        return await self._adapter.fetch_thread(item_id, limit=limit, **kwargs)
+
+    async def fetch_profile(
+        self,
+        handle: str,
+        *,
+        limit: int = 20,
+        **kwargs: Any,
+    ) -> ProfileSummary:
+        await self._pacing.wait_before_action(self._profile_id, "read")
+        return await self._adapter.fetch_profile(handle, limit=limit, **kwargs)
+
+
 class CrawlEngine:
     """Orchestrates bounded exploration runs, triage scoring, persistence, and digests."""
 
@@ -93,7 +150,7 @@ class CrawlEngine:
         self,
         config: GrazeConfig,
         *,
-        store: GrazeStore | None = None,
+        store: StorageBackend | None = None,
         adapters: dict[str, SourceAdapter] | None = None,
         redactor: Redactor | None = None,
         pacing: PacingController | None = None,
@@ -104,8 +161,7 @@ class CrawlEngine:
             identities_file=config.privacy.protected_identities_file or None
         )
         self._owns_store = store is None
-        db_path = GrazeConfig.resolve_path(config.run.db_path)
-        self._store = store or GrazeStore(db_path, redactor=self._redactor)
+        self._store: StorageBackend = store or open_storage_backend(config, redactor=self._redactor)
         self._adapters: dict[str, SourceAdapter] = (
             dict(adapters) if adapters is not None else build_default_adapters()
         )
@@ -123,8 +179,8 @@ class CrawlEngine:
         return self._config
 
     @property
-    def store(self) -> GrazeStore:
-        """Return the active GrazeStore."""
+    def store(self) -> StorageBackend:
+        """Return the active StorageBackend."""
         return self._store
 
     @property
@@ -222,15 +278,20 @@ class CrawlEngine:
                 pattern = _pattern_for_config(pattern_cfg)
                 remaining_budget = max(1, effective_max_items - total_discovered)
                 pattern_limit = min(pattern_cfg.max_items, remaining_budget)
+                paced_adapter = _PacedSourceAdapter(
+                    adapter,
+                    pacing=self._pacing,
+                    profile_id=profile_id,
+                )
                 try:
                     result = await pattern.run(
-                        adapter,
+                        paced_adapter,
                         topics=seed_topics,
                         seed_items=collected_source_items,
                         max_items=pattern_limit,
                         max_depth=pattern_cfg.max_depth,
                     )
-                except (CircuitOpenError, BudgetExhaustedError):
+                except (CircuitOpenError, BudgetExhaustedError, InterfaceDriftError):
                     raise
                 except Exception as exc:
                     source_errors[pattern_cfg.name] = f"{type(exc).__name__}: {exc}"
@@ -293,6 +354,22 @@ class CrawlEngine:
         except BudgetExhaustedError as exc:
             run.status = "halted"
             stop_reason = f"budget_exhausted:{exc}"
+        except InterfaceDriftError as exc:
+            triage_event = await self._triage.capture_drift_diagnostics(
+                source=exc.source,
+                intent=exc.intent,
+                reason=exc.reason,
+                run_id=run.run_id,
+                screenshot_bytes=exc.screenshot_bytes,
+                axtree=exc.axtree,
+                page_url=exc.page_url,
+                metadata=exc.metadata,
+            )
+            run.status = "halted"
+            safe_intent = self._redactor.redact_text(exc.intent)
+            stop_reason = f"interface_drift:{safe_intent}"
+            run.metadata["triage_event_id"] = triage_event.event_id
+            run.metadata["diagnostic_dir"] = triage_event.diagnostic_dir
         except Exception as exc:
             run.status = "failed"
             stop_reason = f"error:{type(exc).__name__}: {exc}"
@@ -396,8 +473,10 @@ class CrawlEngine:
             }
 
         triage_events = self._store.list_triage_events(limit=10)
+        storage_info = self._store.storage_status().to_dict()
         return {
             "db_path": str(GrazeConfig.resolve_path(self._config.run.db_path)),
+            "storage": storage_info,
             "items_total": len(items),
             "items_by_source": by_source,
             "latest_run": latest.model_dump(mode="json") if latest is not None else None,
@@ -412,6 +491,7 @@ class CrawlEngine:
 
         db_path = GrazeConfig.resolve_path(self._config.run.db_path)
         checks["db"] = {"path": str(db_path), "tables": sorted(self._store.table_names())}
+        checks["storage"] = self._store.storage_status().to_dict()
 
         identities_raw = self._config.privacy.protected_identities_file
         if identities_raw:

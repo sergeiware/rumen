@@ -13,6 +13,13 @@ from graze.actions.chrome_bookmarks import NativeMessagingHost, SqliteBookmarkQu
 from graze.config import GrazeConfig, load_config
 from graze.engine import EXIT_CONFIG, EXIT_ERROR, EXIT_OK, EXIT_TRANSIENT, CrawlEngine
 from graze.plugin_emit import SUPPORTED_SURFACES, build_plugins
+from graze.store import (
+    SqliteStorageBackend,
+    StorageError,
+    StorageUnavailableError,
+    migrate_storage,
+    open_storage_backend,
+)
 
 DEFAULT_CONFIG_PATH = Path("~/.config/graze/config.local.toml")
 
@@ -96,6 +103,27 @@ def _build_parser() -> argparse.ArgumentParser:
     host_p.add_argument("--config", default=None)
     host_p.add_argument("--db", default=None)
 
+    stor_p = sub.add_parser("storage", help="Inspect, migrate, or replay storage backends.")
+    stor_sub = stor_p.add_subparsers(dest="storage_command", required=True)
+
+    ss_p = stor_sub.add_parser("status", help="Show active storage backend and replay queue state.")
+    ss_p.add_argument("--config", default=None)
+    ss_p.add_argument("--json", action="store_true", default=False)
+
+    sm_p = stor_sub.add_parser(
+        "migrate", help="Migrate rows from a SQLite store into the configured primary backend."
+    )
+    sm_p.add_argument("--config", default=None)
+    sm_p.add_argument("--from-sqlite", default=None, dest="from_sqlite")
+    sm_p.add_argument("--json", action="store_true", default=False)
+
+    sr_p = stor_sub.add_parser(
+        "replay", help="Replay queued SQLite fallback writes into the primary backend."
+    )
+    sr_p.add_argument("--config", default=None)
+    sr_p.add_argument("--limit", type=int, default=1000)
+    sr_p.add_argument("--json", action="store_true", default=False)
+
     return parser
 
 
@@ -153,7 +181,66 @@ async def _run_async(args: argparse.Namespace) -> int:
         host.serve_forever()
         return EXIT_OK
 
-    with CrawlEngine(config) as engine:
+    if args.command == "storage":
+        try:
+            with open_storage_backend(config) as backend:
+                if args.storage_command == "status":
+                    _emit_output(backend.storage_status().to_dict(), as_json=args.json)
+                    return EXIT_OK
+                if args.storage_command == "replay":
+                    summary = backend.replay_pending(limit=args.limit)
+                    payload = {
+                        "storage": backend.storage_status().to_dict(),
+                        "replay": summary.to_dict(),
+                    }
+                    _emit_output(payload, as_json=args.json)
+                    return EXIT_OK if summary.failed == 0 else EXIT_TRANSIENT
+                if args.storage_command == "migrate":
+                    if backend.primary is None:
+                        _emit_output(
+                            {
+                                "error": "primary storage backend is not active",
+                                "storage": backend.storage_status().to_dict(),
+                            },
+                            as_json=args.json,
+                        )
+                        return EXIT_TRANSIENT
+                    source_raw = (
+                        args.from_sqlite or config.storage.sqlite.path or config.run.db_path
+                    )
+                    source_path = GrazeConfig.resolve_path(source_raw)
+                    if not source_path.exists():
+                        _emit_output(
+                            {"error": f"source SQLite file not found: {source_path}"},
+                            as_json=args.json,
+                        )
+                        return EXIT_CONFIG
+                    with SqliteStorageBackend(source_path) as source_store:
+                        migrated = migrate_storage(source_store, backend.primary)
+                    payload = {
+                        "source_sqlite": str(source_path),
+                        "target_backend": backend.primary.backend_name,
+                        "migrated": migrated.to_dict(),
+                    }
+                    _emit_output(payload, as_json=args.json)
+                    return EXIT_OK
+        except StorageUnavailableError as exc:
+            print(f"storage unavailable: {exc}", file=sys.stderr)
+            return EXIT_TRANSIENT
+        except StorageError as exc:
+            print(f"storage error: {exc}", file=sys.stderr)
+            return EXIT_CONFIG
+
+    try:
+        engine = CrawlEngine(config)
+    except StorageUnavailableError as exc:
+        print(f"storage unavailable: {exc}", file=sys.stderr)
+        return EXIT_TRANSIENT
+    except StorageError as exc:
+        print(f"storage error: {exc}", file=sys.stderr)
+        return EXIT_CONFIG
+
+    with engine:
         if args.command == "doctor":
             code, report = engine.doctor()
             _emit_output(report, as_json=args.json)

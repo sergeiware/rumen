@@ -1,0 +1,7 @@
+{
+  "name": "com.rumen.chrome_reading_list",
+  "description": "Rumen Chrome Reading List snapshot host",
+  "path": "__RUMEN_CHROME_READING_LIST_NATIVE_HOST_PATH__",
+  "type": "stdio",
+  "allowed_origins": ["chrome-extension://kcmhpnajmplpnlajfagepopcglodhgla/"]
+}

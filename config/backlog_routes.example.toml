@@ -1,0 +1,10 @@
+domain = "default"
+exclude = ["Unclassified", "Unclassified / needs review"]
+
+[stores]
+my-project = "PROJ"
+research = "RES"
+
+[routes]
+engineering = ["my-project", "v1"]
+"Science and technology" = ["research", "v1"]

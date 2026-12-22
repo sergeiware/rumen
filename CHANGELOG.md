@@ -9,6 +9,9 @@ documentation.
 ## [Unreleased]
 
 ### Added
+- Backlog curation end-to-end pipeline: batch review pipeline (manifest replay, link/topic repair, reasoned review), 5-judgment curator bridge, guarded CAS promotion-hold reconciler, host-group rollout/evaluation gate, and example routing/API/systemd templates.
+- Chrome Reading List browser extension, native messaging host, snapshot schema, and connector docs.
+- Graze config-driven storage backends (PostgreSQL primary with declarative table projection and SQLite always-on fallback/replay) plus crawl-path read budget enforcement and Tier-3 interface drift diagnostic stops.
 
 - Web dashboard (`rumen web`) with HTMX browsing, views, digests, and backlog candidate review.
 - Read-only Sources API (`rumen sources-api`) and OAuth-protected remote MCP search server (`rumen.remote_mcp`).

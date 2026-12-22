@@ -7,7 +7,48 @@ import tomllib
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+
+class SqliteStorageConfig(BaseModel):
+    """SQLite storage backend configuration."""
+
+    path: str = ""
+
+
+class ProjectionConfig(BaseModel):
+    """Declarative mapping for projecting discovered items into an external Postgres table."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    enabled: bool = False
+    schema_name: str = Field(default="", alias="schema")
+    table: str = ""
+    conflict_columns: list[str] = Field(default_factory=lambda: ["source", "source_id"])
+    source_prefix: str = "graze:"
+    column_map: dict[str, str] = Field(default_factory=dict)
+    immutable_on_conflict: list[str] = Field(default_factory=lambda: ["ingested_at"])
+
+
+class PostgresStorageConfig(BaseModel):
+    """PostgreSQL storage backend configuration (DSN referenced by env var name only)."""
+
+    model_config = ConfigDict(populate_by_name=True)
+
+    dsn_env: str = "GRAZE_DATABASE_URL"
+    schema_name: str = Field(default="graze", alias="schema")
+    connect_timeout_seconds: int = Field(default=5, ge=1, le=120)
+    projection: ProjectionConfig = Field(default_factory=ProjectionConfig)
+
+
+class StorageConfig(BaseModel):
+    """Config-driven backend selection, fallback, and replay behavior."""
+
+    backend: Literal["sqlite", "postgres"] = "sqlite"
+    fallback: Literal["sqlite", "none"] = "sqlite"
+    replay_on_connect: bool = True
+    sqlite: SqliteStorageConfig = Field(default_factory=SqliteStorageConfig)
+    postgres: PostgresStorageConfig = Field(default_factory=PostgresStorageConfig)
 
 
 class RunConfig(BaseModel):
@@ -126,6 +167,7 @@ class GrazeConfig(BaseModel):
     """Root declarative configuration for graze."""
 
     run: RunConfig = Field(default_factory=RunConfig)
+    storage: StorageConfig = Field(default_factory=StorageConfig)
     pacing: PacingConfig = Field(default_factory=PacingConfig)
     convergence: ConvergenceConfig = Field(default_factory=ConvergenceConfig)
     profiles: list[ProfileConfig] = Field(default_factory=list)

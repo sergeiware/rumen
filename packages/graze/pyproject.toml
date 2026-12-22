@@ -24,11 +24,14 @@ cdp = [
 mcp = [
     "mcp>=2.0.0",
 ]
+postgres = [
+    "psycopg[binary]>=3.2",
+]
 web = [
     "patchright>=1.50",
 ]
 dev = [
-    "graze[cdp,mcp]",
+    "graze[cdp,mcp,postgres]",
     "pytest>=8.0",
     "ruff>=0.14.0",
 ]

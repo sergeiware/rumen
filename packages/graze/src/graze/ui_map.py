@@ -18,6 +18,30 @@ TriageCaptureFn = Callable[[str, str, list[dict[str, Any]]], Awaitable[TriageEve
 SCHEMA_VERSION = 1
 
 
+class InterfaceDriftError(RuntimeError):
+    """Raised when Tier-3 UI drift cannot be resolved and crawl must halt with diagnostics."""
+
+    def __init__(
+        self,
+        *,
+        source: str,
+        intent: str,
+        reason: str,
+        axtree: list[dict[str, Any]] | None = None,
+        screenshot_bytes: bytes | None = None,
+        page_url: str = "",
+        metadata: dict[str, Any] | None = None,
+    ) -> None:
+        super().__init__(reason)
+        self.source = source
+        self.intent = intent
+        self.reason = reason
+        self.axtree = axtree
+        self.screenshot_bytes = screenshot_bytes
+        self.page_url = page_url
+        self.metadata = dict(metadata or {})
+
+
 @dataclass(frozen=True)
 class UIResolutionResult:
     """Outcome of resolving a UI intent across the 3-tier self-healing pipeline."""

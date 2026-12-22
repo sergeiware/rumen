@@ -1,0 +1,6 @@
+#!/usr/bin/env python3
+"""Executable entry point for the Chrome Reading List native-messaging host."""
+
+from rumen.chrome_reading_list_host import main
+
+raise SystemExit(main())
