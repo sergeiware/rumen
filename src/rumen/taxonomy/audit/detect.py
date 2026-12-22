@@ -3,12 +3,22 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
-from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
-from rumen.models import ItemConcept, SkosConcept, SkosRelation
+from rumen.classifier.cascade import ClassificationConcept
 from rumen.taxonomy.audit.cluster import SimilarConceptPair
+
+if TYPE_CHECKING:
+    from rumen.storage import CurationStore
+
+
+@dataclass(frozen=True)
+class AuditInventory:
+    concepts: list[ClassificationConcept]
+    assignment_counts: dict[int, int]
+    relations: list[tuple[str, int, int]]
 
 
 @dataclass(frozen=True)
@@ -28,39 +38,46 @@ def detect_issues(
     crowded_item_threshold: int = 100,
     sparse_item_threshold: int = 0,
 ) -> list[AuditIssue]:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return detect_taxonomy_issues(
+        SqlAlchemyCurationStore(session),
+        similar_pairs=similar_pairs,
+        crowded_item_threshold=crowded_item_threshold,
+        sparse_item_threshold=sparse_item_threshold,
+    )
+
+
+def detect_taxonomy_issues(
+    store: CurationStore,
+    *,
+    similar_pairs: list[SimilarConceptPair],
+    crowded_item_threshold: int = 100,
+    sparse_item_threshold: int = 0,
+) -> list[AuditIssue]:
     """Find crowded leaves, dead leaves, and unaliased duplicate pairs.
 
     Only active concepts are candidates.  This is important for self-healing: an
     earlier ``prune`` that deprecated a leaf and an earlier ``consolidate`` that
     added an alias do not get proposed again on every scheduled run.
     """
-    active = session.scalars(
-        select(SkosConcept).where(SkosConcept.status == "active").order_by(SkosConcept.id)
-    ).all()
-    active_ids = {concept.id for concept in active}
-    counts = dict(
-        session.execute(
-            select(ItemConcept.concept_id, func.count(ItemConcept.id)).group_by(
-                ItemConcept.concept_id
-            )
-        ).all()
-    )
-    relations = session.scalars(select(SkosRelation)).all()
+    inventory = store.taxonomy_audit_inventory()
+    active_ids = {concept.id for concept in inventory.concepts}
     children: set[int] = set()
     aliases: set[frozenset[int]] = set()
-    for relation in relations:
-        if relation.relation_type == "broader":
-            children.add(relation.target_concept_id)
-        elif relation.relation_type == "narrower":
-            children.add(relation.source_concept_id)
-        elif relation.relation_type == "useFor":
-            aliases.add(frozenset((relation.source_concept_id, relation.target_concept_id)))
+    for relation_type, source_id, target_id in inventory.relations:
+        if relation_type == "broader":
+            children.add(target_id)
+        elif relation_type == "narrower":
+            children.add(source_id)
+        elif relation_type == "useFor":
+            aliases.add(frozenset((source_id, target_id)))
 
     issues: list[AuditIssue] = []
-    for concept in active:
+    for concept in inventory.concepts:
         if concept.id in children:
             continue
-        item_count = int(counts.get(concept.id, 0))
+        item_count = int(inventory.assignment_counts.get(concept.id, 0))
         if item_count > crowded_item_threshold:
             issues.append(
                 AuditIssue(

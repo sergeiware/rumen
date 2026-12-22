@@ -108,7 +108,6 @@ def import_file(conn: sqlite3.Connection, path: str | Path) -> ImportResult:
             non_podcast += 1
         else:
             events.append((index, event))
-    # Parsing precedes the transaction so malformed file N cannot partially survive.
     with transaction(conn):
         cursor = conn.execute(
             """INSERT INTO spotify_podcast_imports(file_sha256, basename, imported_at, podcast_records,

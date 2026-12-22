@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 from dataclasses import dataclass
 from datetime import date
+from typing import TYPE_CHECKING
 
 from rdflib import Graph, URIRef
 from sqlalchemy import text
@@ -12,10 +13,13 @@ from sqlalchemy.orm import Session
 
 from rumen.taxonomy.materialize import (
     MaterializationResult,
-    materialize_scheme,
+    materialization_rows,
     stable_concept_id,
 )
 from rumen.taxonomy.validate import TaxonomyValidationError
+
+if TYPE_CHECKING:
+    from rumen.storage import CurationStore
 
 logger = logging.getLogger(__name__)
 
@@ -63,27 +67,42 @@ def graft_donor(
     config: DonorConfig,
     mappings: list[tuple[URIRef, URIRef, MappingMetadata]],
 ) -> GraftResult:
-    """Materialize one whole validated donor graph, then retain mapping provenance.
+    from rumen.storage import SqlAlchemyCurationStore
 
-    Validation happens inside ``materialize_scheme`` before its first write.  A bad
-    source therefore leaves an existing, coarser spine untouched instead of producing
-    a partially grafted branch.
-    """
+    return graft_donor_with_store(
+        SqlAlchemyCurationStore(session), graph, config=config, mappings=mappings
+    )
+
+
+def graft_donor_with_store(
+    store: CurationStore,
+    graph: Graph,
+    *,
+    config: DonorConfig,
+    mappings: list[tuple[URIRef, URIRef, MappingMetadata]],
+) -> GraftResult:
     validate_donor_config(config)
     try:
-        result = materialize_scheme(session, graph)
+        concepts, relations = materialization_rows(graph)
     except TaxonomyValidationError as exc:
         logger.warning("skipping donor %s after SKOS validation failure: %s", config.name, exc)
         return GraftResult(None, skipped=True)
-    for source, target, metadata in mappings:
-        _record_mapping(session, source, target, metadata)
-    return GraftResult(result)
+    return GraftResult(
+        store.materialize_taxonomy(
+            concepts,
+            relations,
+            mappings=[
+                (stable_concept_id(source), stable_concept_id(target), metadata)
+                for source, target, metadata in mappings
+            ],
+        )
+    )
 
 
 def _record_mapping(
     session: Session,
-    source: URIRef,
-    target: URIRef,
+    source_id: int,
+    target_id: int,
     metadata: MappingMetadata,
 ) -> None:
     if metadata.relation_type not in {"broadMatch", "closeMatch", "exactMatch"}:
@@ -103,8 +122,8 @@ def _record_mapping(
             "target_version": metadata.target_version,
             "reviewer": metadata.reviewer,
             "review_date": metadata.review_date,
-            "source_id": stable_concept_id(source),
-            "target_id": stable_concept_id(target),
+            "source_id": source_id,
+            "target_id": target_id,
             "relation_type": metadata.relation_type,
         },
     )

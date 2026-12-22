@@ -13,7 +13,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 from rumen.adapters.base import RawItem
-from rumen.net_safety import open_public_request
+from rumen.adapters.http_retry import read_public_text
 
 Fetcher = Callable[[str], str]
 
@@ -27,8 +27,7 @@ class HackerNewsFetchError(RuntimeError):
 
 
 def _http_get(url: str) -> str:
-    with open_public_request(url, timeout=30) as resp:
-        return resp.read().decode("utf-8")
+    return read_public_text(url)
 
 
 def _utcnow() -> datetime:
@@ -75,8 +74,6 @@ class HackerNewsAdapter:
         return f"{_SEARCH_URL}?{params}"
 
     def fetch_new(self, since: datetime | None) -> list[RawItem]:
-        # Both boundaries are fixed before the first request, holding the offset-paginated
-        # result set stable when Algolia honors the server-side numeric filters.
         upper_bound = _utcnow()
         lower_bound = (
             upper_bound - timedelta(hours=self.bootstrap_lookback_hours)

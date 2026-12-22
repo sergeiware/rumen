@@ -88,7 +88,6 @@ def validate_public_https_url(url: str, resolver: Resolver = public_addresses) -
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, target: PublicTarget, timeout: float) -> None:
-        # HTTPSConnection keeps the original host for SNI and certificate checks.
         super().__init__(
             target.host, target.port, timeout=timeout, context=ssl.create_default_context()
         )
@@ -96,7 +95,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
         self._create_connection = self._connect_validated
 
     def _connect_validated(self, address, timeout, source_address=None):
-        # socket.create_connection would resolve again, reopening the DNS race.
         for index, ip in enumerate(self._addresses):
             family = socket.AF_INET6 if ":" in ip else socket.AF_INET
             sock = socket.socket(family, socket.SOCK_STREAM)

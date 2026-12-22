@@ -57,7 +57,6 @@ def test_given_bootstrap_facets_when_fit_classifier_runs_then_it_persists_and_lo
 
 
 def test_given_no_hmc_bundle_when_run_then_it_uses_the_unfit_facet_fallback(session):
-    # A configured run with no reports does not synthesize a flat model; Tier-0 still works.
     concept = SkosConcept(facet="topic", pref_label="tool", scheme="test")
     session.add(concept)
     session.commit()

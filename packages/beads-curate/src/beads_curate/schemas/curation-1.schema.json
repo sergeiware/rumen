@@ -1,0 +1,97 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "curation/1",
+  "type": "object",
+  "required": ["schema", "findings", "proposals", "history", "dismissed"],
+  "$defs": {
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["store", "key"],
+      "properties": {
+        "store": {"type": "string", "minLength": 1},
+        "key": {"type": "string", "minLength": 1}
+      }
+    },
+    "nullable_target": {"anyOf": [{"$ref": "#/$defs/target"}, {"type": "null"}]},
+    "principal": {
+      "enum": ["ai:curation-pass", "ai:curation-evaluator", "check:beads-curate", "human:owner"]
+    },
+    "finding_kind": {
+      "enum": [
+        "exact_url_duplicate",
+        "exact_content_duplicate",
+        "near_duplicate",
+        "suggested_relates_to",
+        "suggested_parent",
+        "missing_sections"
+      ]
+    }
+  },
+  "properties": {
+    "schema": {"const": "curation/1"},
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "target", "score", "detail"],
+        "properties": {
+          "kind": {"$ref": "#/$defs/finding_kind"},
+          "target": {"$ref": "#/$defs/nullable_target"},
+          "score": {"type": ["number", "null"]},
+          "detail": {"type": "string"}
+        }
+      }
+    },
+    "proposals": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "id", "kind", "target", "payload", "rationale", "proposed_by", "proposed_at", "state"
+        ],
+        "properties": {
+          "kind": {"enum": ["relates_to", "parent", "content", "status"]},
+          "target": {"$ref": "#/$defs/target"},
+          "payload": {"type": "object"},
+          "rationale": {"type": "string"},
+          "proposed_by": {"$ref": "#/$defs/principal"},
+          "proposed_at": {"type": "string"},
+          "state": {"enum": ["open", "approved", "rejected"]}
+        }
+      }
+    },
+    "history": {
+      "type": "array",
+      "maxItems": 20,
+      "items": {
+        "type": "object",
+        "required": ["at", "actor", "action", "proposal_id", "finding_kind", "target", "rationale"],
+        "properties": {
+          "at": {"type": "string"},
+          "actor": {"$ref": "#/$defs/principal"},
+          "action": {"type": "string"},
+          "proposal_id": {"type": ["string", "null"]},
+          "finding_kind": {"anyOf": [{"$ref": "#/$defs/finding_kind"}, {"type": "null"}]},
+          "target": {"$ref": "#/$defs/nullable_target"},
+          "rationale": {"type": "string"}
+        }
+      }
+    },
+    "dismissed": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["kind", "target", "at", "actor"],
+        "properties": {
+          "kind": {"$ref": "#/$defs/finding_kind"},
+          "target": {"$ref": "#/$defs/nullable_target"},
+          "at": {"type": "string"},
+          "actor": {"$ref": "#/$defs/principal"}
+        }
+      }
+    }
+  }
+}

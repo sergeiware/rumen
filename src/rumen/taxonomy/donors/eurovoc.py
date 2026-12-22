@@ -57,9 +57,6 @@ def build_politics_policy_graft(
     graph.add((RUMEN_POLITICS_POLICY, SKOS.inScheme, RUMEN_SCHEME))
     graph.add((RUMEN_POLITICS_POLICY, SKOS.prefLabel, Literal("Politics and policy")))
     graph.add((RUMEN_POLITICS_POLICY, SKOS.broader, RUMEN_IPTC_POLITICS))
-    # 0431 is a EuroVoc micro-thesaurus (a ConceptScheme in the source).  This
-    # local source-anchor makes that required closeMatch materializable while
-    # retaining its canonical EuroVoc URI and source attribution.
     graph.add((EUROVOC_0431, RDF.type, SKOS.Concept))
     graph.add((EUROVOC_0431, SKOS.inScheme, RUMEN_SCHEME))
     graph.add((EUROVOC_0431, SKOS.prefLabel, Literal("0431 politics and public safety", lang="en")))

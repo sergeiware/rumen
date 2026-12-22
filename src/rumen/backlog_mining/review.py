@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 from collections import defaultdict
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, NotRequired, TypedDict
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -23,6 +23,14 @@ from rumen.models import (
     BacklogCandidateEvidence,
     BacklogCandidateRecommendation,
 )
+from rumen.storage import SqlAlchemyCurationStore
+
+if TYPE_CHECKING:
+    from rumen.backlog_mining.promotion import PromotionRequest
+
+REVIEW_TASK_PRIORITY = 3
+REVIEW_TASK_LABEL = "source:backlog-mining"
+APPROVED_CANDIDATE_STATES = frozenset({"accepted", "edited"})
 
 
 class CandidateRenderError(ValueError):
@@ -41,11 +49,72 @@ class RenderedCandidate:
     template_revision: str | None
 
 
+class CandidateDraftSummary(TypedDict):
+    title: str
+    body: str
+    evidence_links: tuple[str, ...]
+
+
+class CandidateSummary(TypedDict):
+    id: int
+    fingerprint: str
+    state: str
+    draft: NotRequired[CandidateDraftSummary]
+
+
+class CandidateReview(TypedDict):
+    candidate: dict[str, Any]
+    source_claims: dict[str, list[dict[str, Any]]]
+    internal_context: dict[str, Any]
+    model_inferences: dict[str, list[dict[str, Any]]]
+    task_matches: list[dict[str, Any]]
+    disposition_history: list[dict[str, Any]]
+    recommendations: list[dict[str, Any]]
+
+
+def list_candidates(
+    session: Session, *, state: str | None = None, include_drafts: bool = False
+) -> list[CandidateSummary]:
+    return SqlAlchemyCurationStore(session).list_backlog_candidates(
+        state=state, include_drafts=include_drafts
+    )
+
+
+def _list_candidates(
+    session: Session, *, state: str | None = None, include_drafts: bool = False
+) -> list[CandidateSummary]:
+    """List candidates in review order, optionally rendering approved handoffs."""
+    statement = select(BacklogCandidate).order_by(BacklogCandidate.created_at, BacklogCandidate.id)
+    if state:
+        statement = statement.where(BacklogCandidate.state == state)
+    candidates = []
+    for candidate in session.scalars(statement):
+        entry: CandidateSummary = {
+            "id": candidate.id,
+            "fingerprint": candidate.fingerprint,
+            "state": candidate.state,
+        }
+        if include_drafts and candidate.state in APPROVED_CANDIDATE_STATES:
+            draft = render_candidate(session, candidate.id)
+            entry["draft"] = {
+                "title": draft.title,
+                "body": draft.body,
+                "evidence_links": draft.evidence_links,
+            }
+        candidates.append(entry)
+    return candidates
+
+
 def candidate_for_identifier(session: Session, identifier: str) -> BacklogCandidate:
     """Resolve a stable candidate ID first, then a fingerprint family identifier."""
     candidate = None
     if identifier.isdecimal():
-        candidate = session.get(BacklogCandidate, int(identifier))
+        try:
+            candidate_id = int(identifier)
+        except ValueError:
+            candidate_id = None
+        if candidate_id is not None and candidate_id < 2**63:
+            candidate = session.get(BacklogCandidate, candidate_id)
     if candidate is None:
         candidate = session.scalar(
             select(BacklogCandidate)
@@ -57,7 +126,11 @@ def candidate_for_identifier(session: Session, identifier: str) -> BacklogCandid
     return candidate
 
 
-def candidate_review(session: Session, identifier: str) -> dict[str, Any]:
+def candidate_review(session: Session, identifier: str) -> CandidateReview:
+    return SqlAlchemyCurationStore(session).backlog_candidate_review(identifier)
+
+
+def _candidate_review(session: Session, identifier: str) -> CandidateReview:
     """Return separately-labelled reviewer evidence for one candidate family member."""
     candidate = candidate_for_identifier(session, identifier)
     evidence_by_kind: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -127,25 +200,49 @@ def review_candidate(
     actor: str,
     rationale: str,
     payload: dict[str, Any] | None = None,
+    review_id: str | None = None,
+    promotion: PromotionRequest | None = None,
 ):
-    """Record one selected lifecycle disposition through the existing repository."""
-    candidate = candidate_for_identifier(session, identifier)
-    return CandidateRepository(session).transition(
-        candidate.id,
+    """Record a disposition and optionally execute a journaled task promotion.
+
+    The promotion journal commits the disposition with its intent before filing.
+    A retry can adopt a previously created task by its correlation marker.
+    """
+    store = SqlAlchemyCurationStore(session)
+    frame = store.legacy_backlog_disposition(
+        identifier,
         action=action,
         actor=actor,
         rationale=rationale,
         payload=payload,
+        review_id=review_id,
+    )
+    if promotion is None:
+        return frame
+
+    from rumen.backlog_mining.promotion import PromotionExecutor
+
+    assert frame.target_candidate_id is not None
+    return frame, PromotionExecutor(store).promote(frame.target_candidate_id, promotion)
+
+
+def render_candidate(
+    session: Session, candidate_id: int, *, allow_draft: bool = False
+) -> RenderedCandidate:
+    """Render an eligible candidate without changing queue state."""
+    return SqlAlchemyCurationStore(session).render_backlog_candidate(
+        candidate_id, allow_draft=allow_draft
     )
 
 
-def render_candidate(session: Session, candidate_id: int) -> RenderedCandidate:
-    """Render only approved candidate drafts, without changing queue state."""
-    candidate = session.get(BacklogCandidate, candidate_id)
-    if candidate is None:
-        raise CandidateNotFoundError(f"candidate {candidate_id} does not exist")
-    if candidate.state not in {"accepted", "edited"}:
-        raise CandidateRenderError("only accepted or edited candidates can be rendered")
+def review_task_draft(session: Session, candidate: BacklogCandidate) -> RenderedCandidate:
+    """Render the exact task payload for a disposition that approves the candidate."""
+    return _render_candidate(session, candidate, review_task=True)
+
+
+def _render_candidate(
+    session: Session, candidate: BacklogCandidate, *, review_task: bool = False
+) -> RenderedCandidate:
     title = candidate.content_snapshot.get("title")
     if not isinstance(title, str) or not title.strip():
         raise CandidateRenderError("candidate render payload requires a non-empty title")
@@ -159,16 +256,23 @@ def render_candidate(session: Session, candidate_id: int) -> RenderedCandidate:
             json.dumps(candidate.content_snapshot, indent=2, sort_keys=True),
             "## Assessment",
             json.dumps(candidate.assessment, indent=2, sort_keys=True),
+            "## Evidence links",
+            "\n".join(f"- {link}" for link in evidence_links),
         )
     )
     template_revision = candidate.configuration_snapshot.get("template_revision")
-    return RenderedCandidate(
+    draft = RenderedCandidate(
         candidate_id=candidate.id,
         fingerprint=candidate.fingerprint,
         title=title.strip(),
         body=body,
         evidence_links=tuple(evidence_links),
         template_revision=template_revision if isinstance(template_revision, str) else None,
+    )
+    return (
+        replace(draft, body=f"Candidate ID: {candidate.id}\n\n{draft.body}")
+        if review_task
+        else draft
     )
 
 
@@ -243,6 +347,7 @@ __all__ = [
     "append_candidate_review_references",
     "candidate_for_identifier",
     "candidate_review",
+    "list_candidates",
     "render_candidate",
     "review_candidate",
 ]

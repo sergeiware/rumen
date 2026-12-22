@@ -1,0 +1,8 @@
+[server]
+id = "graze"
+description = "Read-only and bounded-exploration MCP server for graze"
+
+[server.local]
+command = "graze-mcp"
+args = []
+transport = "stdio"

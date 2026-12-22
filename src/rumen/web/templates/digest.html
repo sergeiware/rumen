@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+{% block title %}Digest{% endblock %}
+{% block content %}
+<h1>Digest</h1>
+{% if digest %}
+<p><time datetime="{{ digest.period_start }}">{{ digest.period_start[:10] }}</time>
+  to <time datetime="{{ digest.period_end }}">{{ digest.period_end[:10] }}</time></p>
+{% for key, title in section_titles.items() %}
+<details>
+  <summary>{{ title }}</summary>
+  {% if digest.content.get(key) %}
+  <ul>
+    {% for entry in digest.content[key] %}
+    <li>
+      <strong>{% if entry.source is string and entry.source.startswith(('https://', 'http://')) %}<a href="{{ entry.source }}">{{ entry.title }}</a>{% else %}{{ entry.title }}{% endif %}</strong>
+      {% if entry.summary %}<p>{{ entry.summary }}</p>{% endif %}
+      {% if entry.action %}<p><strong>Action</strong> {{ entry.action }}</p>{% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>No entries.</p>
+  {% endif %}
+</details>
+{% endfor %}
+{% set noise = digest.content.get('noise_suppressed', {}) %}
+<details>
+  <summary>Noise Suppressed ({{ noise.get('count', 0) }})</summary>
+  {% if noise.get('examples') %}
+  <ul>
+    {% for example in noise.examples %}<li>{{ example }}</li>{% endfor %}
+  </ul>
+  {% else %}
+  <p>No examples recorded.</p>
+  {% endif %}
+</details>
+{% else %}
+<p>No digest yet.</p>
+{% endif %}
+{% endblock %}

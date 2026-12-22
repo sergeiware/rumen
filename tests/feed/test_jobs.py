@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import urllib.error
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -11,6 +12,7 @@ import pytest
 from sqlalchemy import select
 
 from rumen.adapters.github_releases import GitHubReleasesAdapter
+from rumen.adapters.github_stars import GitHubStarredListAdapter
 from rumen.adapters.youtube import YouTubeApiClient, YouTubePlaylistAdapter
 from rumen.config import load_config
 from rumen.embeddings import EMBEDDING_DIM, encode_embedding
@@ -44,6 +46,71 @@ class _RaisingAdapter:
         raise RuntimeError("boom")
 
 
+def _stars_list_adapter(error: BaseException) -> GitHubStarredListAdapter:
+    def fetcher(_request):
+        raise error
+
+    return GitHubStarredListAdapter("TEST_GITHUB_TOKEN", "AI Coding Tools", fetcher=fetcher)
+
+
+def _http_error(code: int, reason: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError("https://api.github.com/graphql", code, reason, {}, None)  # type: ignore[arg-type]
+
+
+def test_run_pipeline_when_source_answers_401_then_exits_1_and_names_the_status(
+    session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_GITHUB_TOKEN", "test-token")
+
+    result = run_pipeline(
+        session, adapters=[_stars_list_adapter(_http_error(401, "Bad credentials"))], now=_NOW
+    )
+
+    assert result.ok is False
+    assert result.exit_code == 1
+    failed = session.query(FeedRun).filter_by(status="failed").one()
+    assert failed.error_message == "GitHub Stars List request failed: HTTP 401"
+    assert failed.diagnostics == {"failure_class": "credential"}
+    assert "test-token" not in failed.error_message
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        _http_error(503, "Service Unavailable"),
+        _http_error(429, "Too Many Requests"),
+        urllib.error.URLError("name resolution failed"),
+        TimeoutError("timed out"),
+        ConnectionResetError("reset"),
+    ],
+)
+def test_run_pipeline_when_source_fails_transiently_then_exits_75_for_redelivery(
+    session, monkeypatch: pytest.MonkeyPatch, error: BaseException
+) -> None:
+    monkeypatch.setenv("TEST_GITHUB_TOKEN", "test-token")
+
+    result = run_pipeline(session, adapters=[_stars_list_adapter(error)], now=_NOW)
+
+    assert result.ok is False
+    assert result.exit_code == 75
+    failed = session.query(FeedRun).filter_by(status="failed").one()
+    assert failed.diagnostics == {"failure_class": "transient"}
+
+
+def test_run_pipeline_when_a_permanent_failure_accompanies_a_transient_one_then_exits_1(
+    session, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("TEST_GITHUB_TOKEN", "test-token")
+
+    result = run_pipeline(
+        session,
+        adapters=[_stars_list_adapter(TimeoutError("timed out")), _RaisingAdapter()],
+        now=_NOW,
+    )
+
+    assert result.exit_code == 1
+
+
 class _StubLlm:
     def run(self, prompt: str) -> str:
         return json.dumps(
@@ -55,7 +122,6 @@ def test_run_pipeline_executes_full_chain_and_succeeds(session) -> None:
     result = run_pipeline(session, adapters=[_gh()], now=_NOW)
     assert result.ok is True
     assert result.exit_code == 0
-    # ingestion happened, entities were grouped + ranked.
     assert session.query(FeedItem).count() == 2
     assert session.query(TopicEntity).count() >= 1
     assert session.query(FeedRun).filter_by(status="completed").count() == 1
@@ -63,14 +129,12 @@ def test_run_pipeline_executes_full_chain_and_succeeds(session) -> None:
 
 
 def test_run_pipeline_failed_adapter_reports_nonzero_without_advancing_hwm(session) -> None:
-    # Seed a good completed run first to establish a cursor.
     good = run_ingestion(session, _gh())
     good_hwm = good.high_water_mark
 
     result = run_pipeline(session, adapters=[_RaisingAdapter()], now=_NOW)
     assert result.ok is False
     assert result.exit_code == 1
-    # The failed run did not advance the cursor (idempotency holds for a retry).
     assert last_high_water_mark(
         session, "github_releases:anthropics/anthropic-sdk-python"
     ) == datetime.fromisoformat(good_hwm)
@@ -79,7 +143,7 @@ def test_run_pipeline_failed_adapter_reports_nonzero_without_advancing_hwm(sessi
 def test_run_pipeline_is_idempotent_on_rerun(session) -> None:
     run_pipeline(session, adapters=[_gh()], now=_NOW)
     run_pipeline(session, adapters=[_gh()], now=_NOW)
-    assert session.query(FeedItem).count() == 2  # no duplicate ingest
+    assert session.query(FeedItem).count() == 2
 
 
 def test_given_youtube_discovery_when_pipeline_runs_then_persists_lifecycle_and_transcript_before_grouping(
@@ -187,7 +251,7 @@ def test_run_digest_produces_one_per_period(session) -> None:
 
     first = run_digest(session, llm_command=_StubLlm(), period_start=start, period_end=end)
     again = run_digest(session, llm_command=_StubLlm(), period_start=start, period_end=end)
-    assert again.id == first.id  # re-invocation within the period is a no-op
+    assert again.id == first.id
     assert session.query(Digest).count() == 1
 
 
@@ -237,8 +301,6 @@ def _digest_entity_ids(session, digest_id: int) -> list[int]:
 
 
 def test_run_digest_uses_mmr_rank_position_not_plain_relevance_score(session) -> None:
-    # A and B are near duplicates. B has higher raw relevance than C, but MMR (lambda=.4)
-    # promotes the more diverse C ahead of B after selecting A.
     entities = [
         TopicEntity(
             canonical_title=title,
@@ -426,7 +488,6 @@ def test_load_config_when_new_source_spec_is_invalid_then_rejects_before_ingesti
 
 
 def test_load_config_builds_fallback_ladder(tmp_path: Path, monkeypatch) -> None:
-    # D-3 amendment: `llm_commands` (plural) builds a FallbackLlmCommand chain.
     from rumen.llm import FallbackLlmCommand
 
     cfg_path = tmp_path / "rumen.json"
@@ -457,7 +518,7 @@ def test_load_config_builds_fallback_ladder(tmp_path: Path, monkeypatch) -> None
     cfg = load_config(cfg_path)
     assert isinstance(cfg.llm_command, FallbackLlmCommand)
     assert len(cfg.llm_command.commands) == 3
-    assert cfg.llm_command.commands[0].timeout == 15.0  # timeout flows into each tier
+    assert cfg.llm_command.commands[0].timeout == 15.0
 
 
 def test_load_config_rejects_missing_classifier_alarm_threshold(tmp_path: Path) -> None:
@@ -493,13 +554,12 @@ def test_load_config_overrides_every_tunable(tmp_path: Path) -> None:
         )
     )
     cfg = load_config(cfg_path)
-    # Every knob is config-driven — no magic numbers survive an override.
     assert cfg.commit_batch_size == 42
     assert cfg.max_llm_calls == 7
     assert cfg.classify_write_max_attempts == 4
     assert cfg.classify_write_retry_backoff_seconds == 0.25
     assert cfg.llm_timeout == 30.0
-    assert cfg.llm_command.timeout == 30.0  # timeout flows into the subprocess command
+    assert cfg.llm_command.timeout == 30.0
     assert cfg.tau_class == 0.9
     assert cfg.tau_high == 0.95
     assert cfg.tau_low == 0.6
@@ -511,8 +571,6 @@ def test_load_config_overrides_every_tunable(tmp_path: Path) -> None:
 
 
 def test_budgeted_llm_caps_calls_and_breaks_on_repeated_failures() -> None:
-    # Hardening: a per-run call budget + consecutive-failure breaker so a routing regression
-    # or exhausted quota can never drain the backend with thousands of calls.
     import subprocess
 
     import pytest
@@ -527,7 +585,7 @@ def test_budgeted_llm_caps_calls_and_breaks_on_repeated_failures() -> None:
     assert b.run("x") == "ok"
     assert b.run("x") == "ok"
     with pytest.raises(LlmUnavailable):
-        b.run("x")  # 3rd call refused without touching the backend
+        b.run("x")
     assert b.calls == 2
 
     class _Fail:
@@ -540,5 +598,5 @@ def test_budgeted_llm_caps_calls_and_breaks_on_repeated_failures() -> None:
             b2.run("x")
     assert b2.breaker_open
     with pytest.raises(LlmUnavailable):
-        b2.run("x")  # breaker open → fast refuse, inner not invoked
+        b2.run("x")
     assert b2.calls == 3

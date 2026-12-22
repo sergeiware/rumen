@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 
 import pytest
 
+from rumen.cli import run
 from rumen.mcp_tools import get_feed_digest, get_feed_items, rate_feed_entity
 from rumen.models import Digest, FeedFeedback, FeedItem, FeedView, TopicEntity
+from rumen.storage import SqlAlchemyCurationStore
 from rumen.views import UnknownSortError, UnknownViewError, filter_items, get_view
 
 _NOW = datetime(2026, 7, 10, tzinfo=UTC)
@@ -44,12 +47,11 @@ def test_view_filters_to_its_categories(session) -> None:
 def test_all_view_returns_full_corpus(session) -> None:
     _seed(session)
     cats = {i.category for i in filter_items(session, view_name="All")}
-    assert cats == {"tool", "paper", "politics", "humor"}  # nothing hardcoded out
+    assert cats == {"tool", "paper", "politics", "humor"}
 
 
 def test_ad_hoc_category_reaches_items_absent_from_default_view(session) -> None:
     _seed(session)
-    # politics is not in the AI/ML view, but an ad-hoc filter still reaches it.
     items = filter_items(session, category="politics")
     assert {i.source_id for i in items} == {"pol1"}
 
@@ -103,6 +105,39 @@ def test_get_feed_items_honors_view_and_ad_hoc(session) -> None:
         i["source_id"] if "source_id" in i else i["category"]
         for i in get_feed_items(session, category="humor")
     } == {"humor"}
+
+
+def test_given_saved_source_and_sort_when_limiting_then_cli_and_mcp_agree(session, capsys):
+    view = "Bookmarks by category"
+    for day, source, category in [
+        (1, "bookmarks", "notes"),
+        (2, "bookmarks", "paper"),
+        (3, "blog", "guide"),
+    ]:
+        session.add(
+            FeedItem(
+                source=source,
+                source_id=category,
+                url=f"u/{category}",
+                title=category,
+                category=category,
+                published_at=datetime(2026, 7, day, tzinfo=UTC),
+            )
+        )
+    session.add(
+        FeedView(
+            name=view,
+            filter_json={"source": ["bookmarks"]},
+            sort_json={"by": "category", "dir": "asc"},
+        )
+    )
+    session.commit()
+
+    assert run(["feed", "items", "--view", view, "--limit", "1"], session) == 0
+    cli_items = json.loads(capsys.readouterr().out)
+    store = SqlAlchemyCurationStore(session)
+    assert get_feed_items(store, view=view, limit=1) == cli_items
+    assert [item["title"] for item in cli_items] == ["notes"]
 
 
 def test_rate_feed_entity_writes_feedback(session) -> None:

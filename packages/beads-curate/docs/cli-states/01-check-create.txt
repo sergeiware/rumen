@@ -1,0 +1,23 @@
+$ python -m beads_curate check --json --item $SCRATCH/item-create.json --beads-dir $SCRATCH/store
+exit code: 0
+--- stdout
+{
+  "schema": "curation-check/1",
+  "verdict": "create",
+  "reason": null,
+  "duplicate_of": null,
+  "findings": [
+    {
+      "kind": "missing_sections",
+      "target": null,
+      "score": null,
+      "detail": "missing: Acceptance Criteria"
+    }
+  ],
+  "inventory": {
+    "store": "PRB",
+    "checked_at": "2026-12-14T14:08:42.089639Z",
+    "complete": true
+  }
+}
+--- stderr

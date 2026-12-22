@@ -34,7 +34,6 @@ def _add(session, source, source_id, url, *, title="", offset=0) -> FeedItem:
 
 
 def test_classification_interrupted_midrun_keeps_committed_batches(session, monkeypatch) -> None:
-    # 8 github items (Tier-0 → "tool", deterministic, no embedding/LLM).
     for n in range(8):
         _add(session, f"github_releases:owner/r{n}", f"g{n}", f"https://github.com/owner/r{n}")
     session.add_all(
@@ -51,7 +50,7 @@ def test_classification_interrupted_midrun_keeps_committed_batches(session, monk
 
     def _boom(*args, **kwargs):
         seen["n"] += 1
-        if seen["n"] == 5:  # fail on the 5th item — batches of 2 already committed items 1-4
+        if seen["n"] == 5:
             raise RuntimeError("simulated crash mid-classification")
         return real(*args, **kwargs)
 
@@ -60,9 +59,9 @@ def test_classification_interrupted_midrun_keeps_committed_batches(session, monk
     with pytest.raises(RuntimeError):
         classify_pending(session, commit_batch_size=2, classify_write_max_attempts=1)
 
-    session.rollback()  # drop the failed (uncommitted) transaction
+    session.rollback()
     classified = session.query(FeedItem).filter(FeedItem.category == "tool").count()
-    assert classified == 4  # two committed batches survived the crash, not zero
+    assert classified == 4
 
 
 def test_grouping_interrupted_midrun_keeps_committed_entities(session, monkeypatch) -> None:
@@ -85,14 +84,11 @@ def test_grouping_interrupted_midrun_keeps_committed_entities(session, monkeypat
         group_pending(session, embed=False, commit_batch_size=2)
 
     session.rollback()
-    assert session.query(TopicEntity).count() == 4  # committed batches survived
-    # expire_on_commit is restored even on the exception path (finally block).
+    assert session.query(TopicEntity).count() == 4
     assert session.expire_on_commit is True
 
 
 def test_grouping_resumes_on_ungrouped_items_after_partial_run(session, monkeypatch) -> None:
-    # After a partial grouping run, a re-run must pick up only the still-ungrouped pointers
-    # (idempotent on topic_entity_id IS NULL) and finish the job.
     for n in range(8):
         _add(session, "reddit", f"v{n}", f"https://reddit.com/r/y/{n}", title=f"item {n}", offset=n)
     session.commit()
@@ -112,7 +108,7 @@ def test_grouping_resumes_on_ungrouped_items_after_partial_run(session, monkeypa
     session.rollback()
     assert session.query(FeedItem).filter(FeedItem.topic_entity_id.is_(None)).count() == 4
 
-    monkeypatch.undo()  # "restart" the process — recompute_entity works again
+    monkeypatch.undo()
     group_pending(session, embed=False, commit_batch_size=2)
     assert session.query(FeedItem).filter(FeedItem.topic_entity_id.is_(None)).count() == 0
-    assert session.query(TopicEntity).count() == 8  # all eight now grouped, none lost or dup'd
+    assert session.query(TopicEntity).count() == 8

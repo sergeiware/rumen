@@ -244,7 +244,7 @@ def test_given_transient_row_write_failure_when_classifying_then_retries_and_per
         )
 
     row = session.get(FeedItem, item.id)
-    assert calls == 2  # The failed facet write is retried for the same row.
+    assert calls == 2
     assert counts["rule"] == 1
     assert row is not None and row.category == "tool"
     assert session.query(ItemConcept).filter_by(item_id=item.id, concept_id=tool.id).count() == 1
@@ -508,12 +508,10 @@ def test_given_earlier_row_in_uncommitted_batch_when_later_row_retries_then_earl
         nonlocal calls
         calls += 1
         if row.id == second.id and calls <= 2:
-            # first item's _replace_facet call already succeeded (calls==1) before this fires
             raise RuntimeError("transient write failure on second item")
         return original(session_arg, row, assignment)
 
     monkeypatch.setattr(cascade, "_replace_facet", fail_on_second_item_once)
-    # commit_batch_size large enough that both rows land in the SAME uncommitted batch
     classify_pending(
         session,
         commit_batch_size=50,

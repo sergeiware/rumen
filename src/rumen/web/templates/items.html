@@ -1,0 +1,28 @@
+{% extends "base.html" %}
+{% block title %}Items{% endblock %}
+{% block content %}
+<h1>Items</h1>
+<form class="filters" method="get" action="{{ url_for('items_page').path }}">
+  <label>Saved view
+    <select name="view">
+      <option value="">All items</option>
+      {% for saved in views %}
+      <option value="{{ saved.name }}"{% if saved.name == view %} selected{% endif %}>{{ saved.name }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <label>Category <input name="category" value="{{ category }}"></label>
+  <label>Source <input name="source" value="{{ source }}"></label>
+  <label>Search title or text <input type="search" name="q" value="{{ q }}"></label>
+  <label>Sort by
+    <select name="sort">
+      <option value="">View default</option>
+      {% for key, label in sorts.items() %}
+      <option value="{{ key }}"{% if key == sort %} selected{% endif %}>{{ label }}</option>
+      {% endfor %}
+    </select>
+  </label>
+  <button type="submit">Apply</button>
+</form>
+{% include "item_list.html" %}
+{% endblock %}

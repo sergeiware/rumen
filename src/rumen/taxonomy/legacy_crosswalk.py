@@ -24,9 +24,6 @@ class TopicConcept:
 
     @property
     def uri(self) -> str:
-        # A plain string, not `rdflib.URIRef`: this module is imported by the core Alembic
-        # migration (0008), which must run without the optional `taxonomy` extra installed
-        # (D-24). Every consumer only ever calls `str()` on this value.
         return f"{_KC}topic/iptc-{self.slug}"
 
     @property
@@ -48,8 +45,6 @@ TOPIC_CONCEPTS = (
     NEEDS_REVIEW,
 )
 
-# This is intentionally a partial seed, not a claim to enumerate the live 41-label
-# corpus.  It covers only the case/synonym/junk/singleton examples documented in that diagnosis.
 LEGACY_CATEGORY_CROSSWALK: dict[str, TopicConcept] = {
     "Other": NEEDS_REVIEW,
     "other": NEEDS_REVIEW,

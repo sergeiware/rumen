@@ -37,9 +37,6 @@ ex:root skos:narrower ex:child .
 def test_materialize_scheme_when_valid_then_writes_concepts_and_supported_relations(
     session,
 ) -> None:
-    # Migration 0008 seeds 5 baseline topic-spine concepts (T-14) into every migrated
-    # DB, independent of this test's own scheme -- scope the query to this scheme only
-    # so that seed doesn't leak into a set-equality assertion.
     result = materialize_scheme(session, load_skos(_VALID, format="turtle"))
     session.commit()
 
@@ -68,8 +65,6 @@ def test_materialize_scheme_when_valid_then_writes_concepts_and_supported_relati
 
 
 def test_materialize_scheme_when_unchanged_then_is_idempotent(session) -> None:
-    # Baseline captured after migration (which seeds 5 T-14 topic-spine concepts) so
-    # the assertion is a delta, not an absolute count -- robust to future seed changes.
     baseline_concepts = session.execute(text("SELECT count(*) FROM skos_concepts")).scalar()
     graph = load_skos(_VALID, format="turtle")
     first = materialize_scheme(session, graph)

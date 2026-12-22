@@ -12,6 +12,4 @@ from hashlib import sha256
 
 
 def stable_concept_id(uri: str) -> int:
-    # The schema's INTEGER primary key is Postgres int4, so keep the deterministic opaque ID
-    # in its signed range.  RDF URIs remain the authoring identifiers; this id is runtime-only.
     return int.from_bytes(sha256(str(uri).encode()).digest()[:4], "big") & 0x7FFFFFFF

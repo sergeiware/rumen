@@ -59,7 +59,6 @@ def test_bookmark_zero_match_is_retained_and_annotated(session) -> None:
     session.commit()
 
     apply_keyword_filter(session)
-    # Bookmark bypasses the inclusion drop even with zero matches.
     kept = session.query(FeedItem).filter_by(source_id="b1").one()
     assert kept.matched_keywords is None
     annotated = session.query(FeedItem).filter_by(source_id="b2").one()
@@ -81,8 +80,6 @@ def test_suppress_drops_any_source_even_with_inclusion_match(session) -> None:
 
 
 def test_empty_inclusion_list_default_open_when_empty_keeps_items(session) -> None:
-    # Documented default: open_when_empty=True — an empty inclusion list keeps
-    # keyword-scored items (an unconfigured list must not drop the whole corpus).
     _add_item(session, "github_releases", "g4", "anything at all")
     session.commit()
     apply_keyword_filter(session)

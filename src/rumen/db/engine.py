@@ -17,10 +17,12 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 from contextlib import contextmanager
+from pathlib import Path
 
 from sqlalchemy import create_engine, event, text
-from sqlalchemy.engine import Engine
+from sqlalchemy.engine import URL, Engine, make_url
 from sqlalchemy.orm import Session
 
 _engine: Engine | None = None
@@ -205,6 +207,40 @@ def get_engine() -> Engine:
         _ensure_pg_schema(engine, schema)
     _engine = engine
     return _engine
+
+
+@contextmanager
+def read_only_engine(dsn: str | None) -> Iterator[Engine]:
+    """Use the configured database without provisioning it or sharing a writable pool."""
+    url = make_url(normalize_pg_driver(dsn) if dsn else db_url())
+    schema = None if url.get_backend_name() == "sqlite" else db_schema()
+    with existing_database_engine(url, schema=schema) as engine:
+        yield engine
+
+
+@contextmanager
+def existing_database_engine(
+    url: URL, *, schema: str | None, writable: bool = False
+) -> Iterator[Engine]:
+    is_sqlite = url.get_backend_name() == "sqlite"
+    connect_args, engine_kwargs = _connection_config(is_sqlite, schema)
+    if is_sqlite:
+        if not url.database or url.database == ":memory:":
+            raise ValueError("SQLite requires an existing database file")
+        database = url.database
+        if not database.startswith("file:"):
+            database = Path(database).resolve().as_uri()
+        mode = "rw" if writable else "ro"
+        url = url.set(database=database).update_query_dict({"mode": mode, "uri": "true"})
+    elif not writable:
+        connect_args["options"] = (
+            f"{connect_args.get('options', '')} -cdefault_transaction_read_only=on"
+        )
+    engine = create_engine(url, connect_args=connect_args, **engine_kwargs)
+    try:
+        yield engine
+    finally:
+        engine.dispose()
 
 
 def reset_engine() -> None:

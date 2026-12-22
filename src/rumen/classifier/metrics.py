@@ -19,10 +19,10 @@ from rumen.models import (
     FeedItem,
     SkosConcept,
 )
-from rumen.taxonomy.hmc.fit import FacetFitReport
 
 if TYPE_CHECKING:
     from rumen.classifier.cascade import FacetDecision
+    from rumen.taxonomy.hmc.fit import FacetFitReport
 
 _BINS = ("0.0-0.2", "0.2-0.4", "0.4-0.6", "0.6-0.8", "0.8-1.0")
 
@@ -70,8 +70,6 @@ def _gold_metrics(report: FacetFitReport | None) -> dict:
         "false_negatives": evaluation.false_negatives,
         "precision": evaluation.precision,
         "recall": evaluation.recall,
-        # The held-out set contains assigned positives, not true negatives. These are the
-        # observable FP/FN rates for its predicted and gold positive populations.
         "false_positive_rate": evaluation.false_positives / positives if positives else 0.0,
         "false_negative_rate": evaluation.false_negatives / gold if gold else 0.0,
     }
@@ -88,6 +86,12 @@ def _report_metadata(report: FacetFitReport | None) -> dict | None:
         "skipped": report.skipped,
         "gold_evaluation": _gold_metrics(report),
     }
+
+
+def classification_report_metadata(
+    reports: dict[str, FacetFitReport] | None,
+) -> dict[str, dict | None]:
+    return {facet: _report_metadata(report) for facet, report in (reports or {}).items()}
 
 
 def _manifest_metadata(classifier_path: str | None) -> dict | None:
@@ -109,6 +113,22 @@ def start_or_resume_pass(
     tau_class: float,
     classifier_path: str | None,
 ) -> ClassifierMetricSnapshot:
+    from rumen.storage import SqlAlchemyClassificationOperations
+
+    return SqlAlchemyClassificationOperations(session).legacy_start_classification_pass(
+        report_metadata=classification_report_metadata(reports),
+        tau_class=tau_class,
+        classifier_path=classifier_path,
+    )
+
+
+def _start_or_resume_pass(
+    session: Session,
+    *,
+    report_metadata: dict[str, dict | None],
+    tau_class: float,
+    classifier_path: str | None,
+) -> ClassifierMetricSnapshot:
     """Create one durable pass, or return the interrupted pass for exact continuation."""
     existing = session.scalars(
         select(ClassifierMetricSnapshot)
@@ -124,11 +144,10 @@ def start_or_resume_pass(
             )
         return existing
 
-    reports = reports or {}
     active_facets = set(
         session.scalars(select(SkosConcept.facet).where(SkosConcept.status == "active"))
     )
-    facets = sorted(active_facets | set(reports))
+    facets = sorted(active_facets | set(report_metadata))
     high_water = session.scalar(
         select(func.max(FeedItem.id)).where(
             FeedItem.status == "active",
@@ -136,8 +155,7 @@ def start_or_resume_pass(
         )
     )
     config_facets = {
-        facet: {"tau_class": tau_class, "manifest": _report_metadata(reports.get(facet))}
-        for facet in facets
+        facet: {"tau_class": tau_class, "manifest": report_metadata.get(facet)} for facet in facets
     }
     snapshot = ClassifierMetricSnapshot(
         classification_pass_id=str(uuid.uuid4()),
@@ -250,6 +268,12 @@ def _review_metrics(
 
 
 def finalize_pass(session: Session, snapshot: ClassifierMetricSnapshot) -> None:
+    from rumen.storage import SqlAlchemyClassificationOperations
+
+    SqlAlchemyClassificationOperations(session).legacy_finalize_classification_pass(snapshot)
+
+
+def _finalize_pass(session: Session, snapshot: ClassifierMetricSnapshot) -> None:
     """Attach computed rates/review evidence and publish a completed snapshot."""
     now = _utcnow()
     accumulator = copy.deepcopy(snapshot.accumulator_json)
@@ -276,10 +300,11 @@ def finalize_pass(session: Session, snapshot: ClassifierMetricSnapshot) -> None:
 
 
 def fail_pass(session: Session, snapshot: ClassifierMetricSnapshot, exc: Exception) -> None:
-    """Persist an interrupted pass for retry without publishing its partial telemetry."""
-    snapshot.error_message = "".join(traceback.format_exception(exc))
-    session.add(snapshot)
-    session.commit()
+    from rumen.storage import SqlAlchemyClassificationOperations
+
+    SqlAlchemyClassificationOperations(session).legacy_fail_classification_pass(
+        snapshot, "".join(traceback.format_exception(exc))
+    )
 
 
 def snapshot_payload(snapshot: ClassifierMetricSnapshot, *, threshold: float | None = None) -> dict:
@@ -317,6 +342,20 @@ def snapshots_in_range(
     since: datetime | None = None,
     until: datetime | None = None,
     threshold: float | None = None,
+) -> list[dict]:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return SqlAlchemyCurationStore(session).classifier_snapshots(
+        since=since, until=until, threshold=threshold
+    )
+
+
+def _snapshots_in_range(
+    session: Session,
+    *,
+    since: datetime | None,
+    until: datetime | None,
+    threshold: float | None,
 ) -> list[dict]:
     statement = select(ClassifierMetricSnapshot).where(
         ClassifierMetricSnapshot.status == "complete"

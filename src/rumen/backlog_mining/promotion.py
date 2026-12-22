@@ -1,29 +1,45 @@
-"""The sole Beads-writing boundary for human-approved candidate promotions."""
+"""The Beads-writing boundary for candidate promotions."""
 
 from __future__ import annotations
 
 import json
 import subprocess
-from dataclasses import asdict, dataclass, field
+from collections.abc import Iterable
+from dataclasses import asdict, dataclass, field, replace
 from hashlib import sha256
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from sqlalchemy.orm import Session
 
-from rumen.backlog_mining.repository import CandidateTaskLinkRepository
-from rumen.backlog_mining.review import render_candidate
-from rumen.backlog_mining.task_store import BeadsTaskStoreReader
-from rumen.models import BacklogCandidate, BacklogCandidateTaskLink
+from rumen.backlog_mining.review import (
+    APPROVED_CANDIDATE_STATES,
+    REVIEW_TASK_LABEL,
+    REVIEW_TASK_PRIORITY,
+)
+from rumen.backlog_mining.task_store import BeadsTaskStoreReader, selected_store_environment
+from rumen.storage import SqlAlchemyCurationStore
+
+if TYPE_CHECKING:
+    from rumen.models import BacklogCandidate
+    from rumen.storage import (
+        BacklogReviewTarget,
+        CurationStore,
+        ObservedPromotionLink,
+        PromotionResult,
+        PromotionStepReceipt,
+        PromotionTaskIdentity,
+    )
 
 
 class PromotionError(ValueError):
     """A promotion was rejected before, or safely stopped during, a Beads write."""
 
 
+RELEASE_LABEL = "backlog-mined"
 _STATUS_VALUES = frozenset({"open", "in_progress", "blocked", "deferred", "closed"})
-_EXISTING_PRIMITIVES = frozenset({"related", "shared-epic", "update", "status"})
+_EXISTING_PRIMITIVES = frozenset({"related", "shared-epic", "update", "status", "comment"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -45,35 +61,224 @@ class PromotionRequest:
     epic_status: str | None = None
     approved_plan: str | None = None
     confirm_plan: str | None = None
+    automatic_held: bool = False
+    review_task_defaults: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _Release:
+    marker: str
+    actor: str
+    rationale: str
+    observed: dict[str, Any] | None
+    flip_held: bool
 
 
 @dataclass(slots=True)
 class _Operation:
-    candidate: BacklogCandidate
+    candidate: BacklogReviewTarget
     request: PromotionRequest
     operation_id: str
     task_store: str
-    existing: BacklogCandidateTaskLink | None
+    existing: ObservedPromotionLink | None
     existing_show: dict[str, Any] | None
     guarded: dict[str, bytes]
-    receipts: list[dict[str, Any]] = field(default_factory=list)
+    release_marker: str | None = None
+    receipts: list[PromotionStepReceipt] = field(default_factory=list)
     markers: dict[str, str] = field(default_factory=dict)
 
 
 class PromotionExecutor:
     """Execute AC-DT-1 through one real ``bd`` subprocess boundary."""
 
-    def __init__(self, session: Session, *, executable: str = "bd") -> None:
-        self.session = session
+    def __init__(self, session: Session | CurationStore, *, executable: str = "bd") -> None:
+        self.store = SqlAlchemyCurationStore(session) if isinstance(session, Session) else session
         self.executable = executable
+        self.directory: Path | None = None
 
-    def execute(self, candidate: BacklogCandidate, request: PromotionRequest) -> dict[str, Any]:
-        """Validate and execute a single human-selected promotion operation."""
+    def execute(self, candidate: BacklogCandidate, request: PromotionRequest) -> PromotionResult:
+        return self.promote(candidate.id, request)
+
+    def release(
+        self,
+        directory: Path,
+        *,
+        candidate_id: int | None,
+        existing_task: str | None,
+        dry_run: bool,
+        actor: str | None = None,
+        rationale: str | None = None,
+    ) -> list[dict[str, object]]:
+        if existing_task is not None and candidate_id is None:
+            raise PromotionError("--existing-task requires --candidate")
+        attribution = None
+        if not dry_run:
+            if not actor or not actor.strip() or not rationale or not rationale.strip():
+                raise PromotionError("--actor and --rationale are required when applying a release")
+            attribution = (actor.strip(), rationale.strip())
+        directory = directory.resolve()
+        if not (directory / ".beads").is_dir():
+            raise PromotionError("selected directory has no Beads store")
+        try:
+            self.directory = directory
+            ids = (
+                [candidate_id]
+                if candidate_id is not None
+                else [
+                    row["id"]
+                    for row in self.store.list_backlog_candidates()
+                    if row["state"] in APPROVED_CANDIDATE_STATES
+                ]
+            )
+            results = []
+            for key in ids:
+                candidate = self.store.backlog_review_target(str(key))
+                if candidate.state not in APPROVED_CANDIDATE_STATES:
+                    if candidate_id is not None:
+                        raise PromotionError("only accepted or edited candidates can be released")
+                    continue
+                if self._release_directory(candidate) != directory:
+                    if candidate_id is not None:
+                        raise PromotionError("candidate targets another Beads directory")
+                    continue
+                results.append(
+                    self._release_candidate(
+                        replace(candidate, task_store_path=str(directory)),
+                        existing_task,
+                        attribution,
+                    )
+                )
+            return results
+        except (OSError, subprocess.SubprocessError) as exc:
+            raise PromotionError(
+                "Beads release could not read or write the selected store"
+            ) from exc
+
+    def accepted_release_targets(self, configured: Iterable[Path]) -> list[str]:
+        configured_paths = set(configured)
+        if not configured_paths:
+            return []
+        accepted_paths = {
+            self._release_directory(self.store.backlog_review_target(str(row["id"])))
+            for row in self.store.list_backlog_candidates(state="accepted")
+        }
+        return sorted(str(path) for path in configured_paths & accepted_paths)
+
+    @staticmethod
+    def _release_directory(candidate: BacklogReviewTarget) -> Path | None:
+        destination = candidate.task_store_path
+        if destination is not None and not isinstance(destination, str):
+            raise PromotionError("candidate task-store path must be absolute")
+        target = Path(destination) if destination is not None else Path.cwd()
+        return target.resolve() if target.is_absolute() else None
+
+    @staticmethod
+    def _release_priority(candidate: BacklogReviewTarget) -> str:
+        priority = candidate.release_priority
+        return str(
+            priority if type(priority) is int and priority in range(5) else REVIEW_TASK_PRIORITY
+        )
+
+    def _release_candidate(
+        self,
+        candidate: BacklogReviewTarget,
+        existing_task: str | None,
+        attribution: tuple[str, str] | None,
+    ) -> dict[str, object]:
+        draft = self.store.render_backlog_candidate(candidate.id)
+        if not candidate.task_store:
+            raise PromotionError("candidate has no configured task-store identity")
+        marker = f"kc:{candidate.id}"
+        filed_task = self._existing_marker(marker)
+        links = set()
+        if filed_task is None:
+            links = {
+                f"{link['task_store']}:{link['external_task_key']}"
+                for link in self.store.backlog_candidate_review(str(candidate.id))["task_matches"]
+                if link["task_store"] == candidate.task_store
+            }
+            if existing_task is None:
+                if len(links) > 1:
+                    raise PromotionError(
+                        f"candidate {candidate.id} has multiple task links; select one with --existing-task"
+                    )
+                existing_task = next(iter(links), None)
+
+        target = None
+        action = "create"
+        observed = None
+        if filed_task is not None:
+            target, action = f"{candidate.task_store}:{filed_task}", "skip"
+            existing_task = None
+        elif existing_task is not None:
+            store, key = self._split_task_key(existing_task)
+            if store != candidate.task_store:
+                raise PromotionError("selected task-store does not match the candidate task-store")
+            observed = self._show(key)
+            target = existing_task
+            if self._has_release_comment(key, marker):
+                action = "skip"
+            elif target in links and self._is_held_task(observed):
+                action = "flip"
+            else:
+                action = "comment"
+
+        if attribution is not None:
+            result = self._execute(
+                candidate,
+                PromotionRequest(
+                    primitive="new" if existing_task is None else "comment",
+                    actor="rumen-backlog-release",
+                    existing_task=existing_task,
+                    operation_id=f"backlog-release:{candidate.id}",
+                ),
+                release=_Release(marker, *attribution, observed, action == "flip"),
+            )
+            if result["state"] == "skipped":
+                action = "skip"
+        return {
+            "candidate_id": candidate.id,
+            "title": draft.title,
+            "action": action,
+            "target": target,
+        }
+
+    def promote(self, candidate_id: int, request: PromotionRequest) -> PromotionResult:
+        candidate = self.store.backlog_review_target(str(candidate_id))
+        if request.automatic_held:
+            if request.primitive != "new" or not request.operation_id:
+                raise PromotionError("automatic held promotion requires new and an operation id")
+            store_path = candidate.task_store_path
+            if not isinstance(store_path, str) or not Path(store_path).is_absolute():
+                raise PromotionError("automatic held promotion requires an absolute store path")
+            with self.store.automatic_promotion_lock(request.operation_id, store_path):
+                return self._execute(candidate, request)
+        return self._execute(candidate, request)
+
+    def _execute(
+        self,
+        candidate: BacklogReviewTarget,
+        request: PromotionRequest,
+        *,
+        release: _Release | None = None,
+    ) -> PromotionResult:
+        """Validate and execute a single promotion operation."""
+        release_marker = release.marker if release is not None else None
         if request.primitive not in {"new", *_EXISTING_PRIMITIVES}:
             raise PromotionError(f"unsupported promotion primitive {request.primitive!r}")
-        task_store = candidate.configuration_snapshot.get("task_store")
+        if request.primitive == "comment" and release_marker is None:
+            raise PromotionError("comment promotion requires an approved release")
+        task_store = candidate.task_store
         if not isinstance(task_store, str) or not task_store:
             raise PromotionError("candidate has no configured task-store identity")
+        store_path = candidate.task_store_path
+        if store_path is not None and (
+            not isinstance(store_path, str) or not Path(store_path).is_absolute()
+        ):
+            raise PromotionError("candidate task-store path must be absolute")
+        self.directory = Path(store_path) if store_path is not None else None
+        if self.directory is not None and not (self.directory / ".beads").is_dir():
+            raise PromotionError("selected directory has no Beads store")
         if (
             request.primitive == "shared-epic"
             and request.approved_plan
@@ -82,10 +287,16 @@ class PromotionExecutor:
             raise PromotionError("--approved-plan requires an explicit --operation-id")
         operation_id = request.operation_id or str(uuid4())
         try:
-            existing, existing_show = self._resolve_existing(candidate, request, task_store)
+            existing, existing_show = self._resolve_existing(
+                candidate, request, task_store, observed=release.observed if release else None
+            )
             linked_class = self._linked_class(existing, existing_show)
             self._validate_rule(request, linked_class, existing)
-            guarded = self._capture_guard(request, existing_show)
+            guarded = (
+                {}
+                if release is not None and release.flip_held
+                else self._capture_guard(request, existing_show)
+            )
         except (OSError, subprocess.SubprocessError) as exc:
             raise PromotionError(f"Beads preflight failed: {exc}") from exc
         operation = _Operation(
@@ -96,23 +307,27 @@ class PromotionExecutor:
             existing=existing,
             existing_show=existing_show,
             guarded=guarded,
+            release_marker=release_marker,
         )
         try:
             plan = self._plan_for_shared_epic(operation)
         except OSError as exc:
             raise PromotionError(f"approved plan is unreadable: {exc}") from exc
-        journal = CandidateTaskLinkRepository(self.session)
-        attempt = journal.begin_operation(
+        payload = self._payload(request, plan)
+        if release_marker is not None:
+            payload["release_marker"] = release_marker
+            payload["release_directory"] = str(self.directory)
+        attempt = self.store.claim_promotion(
             operation_id=operation_id,
             candidate_id=candidate.id,
             actor=request.actor,
             primitives=self._primitives(request),
-            requested_payload=self._payload(request, plan),
+            requested_payload=payload,
         )
         if attempt.state != "pending":
             return {"operation_id": operation_id, "state": attempt.state, "resumed": True}
-        operation.receipts = [dict(receipt) for receipt in attempt.step_receipts]
-        operation.markers = dict(attempt.correlation_markers)
+        operation.receipts = attempt.step_receipts
+        operation.markers = attempt.correlation_markers
         try:
             if request.primitive == "new":
                 self._create_candidate_task(operation, "new")
@@ -126,10 +341,14 @@ class PromotionExecutor:
                     self._change_status(operation)
             elif request.primitive == "status":
                 self._change_status(operation)
+            elif request.primitive == "comment":
+                assert release is not None
+                if not self._append_release_comment(operation, release):
+                    return {"operation_id": operation_id, "state": "skipped"}
             else:
                 self._shared_epic(operation, plan)
             links = self._persist_links(operation)
-            completed = journal.complete_operation(
+            return self.store.complete_promotion(
                 operation_id,
                 selected_task_links=links,
                 step_receipts=operation.receipts,
@@ -137,19 +356,26 @@ class PromotionExecutor:
                 after_observation=self._after_observation(operation),
                 correlation_markers=operation.markers,
             )
-            return {"operation_id": completed.operation_id, "state": completed.state}
         except Exception as exc:
-            journal.fail_operation(operation_id, error_payload={"error": str(exc)})
+            if release_marker is not None and isinstance(
+                exc, (OSError, subprocess.SubprocessError)
+            ):
+                error = "Beads release could not complete; retry rumen backlog release"
+                self.store.fail_promotion(operation_id, error=error)
+                raise PromotionError(error) from exc
+            self.store.fail_promotion(operation_id, error=str(exc))
             if isinstance(exc, PromotionError):
                 raise
             raise PromotionError(str(exc)) from exc
 
     def _resolve_existing(
         self,
-        candidate: BacklogCandidate,
+        candidate: BacklogReviewTarget,
         request: PromotionRequest,
         task_store: str,
-    ) -> tuple[BacklogCandidateTaskLink | None, dict[str, Any] | None]:
+        *,
+        observed: dict[str, Any] | None = None,
+    ) -> tuple[ObservedPromotionLink | None, dict[str, Any] | None]:
         if request.primitive == "new":
             if request.existing_task is not None:
                 raise PromotionError("new promotion must not select an existing task")
@@ -161,7 +387,9 @@ class PromotionExecutor:
         store, key = self._split_task_key(request.existing_task)
         if store != task_store:
             raise PromotionError("selected task-store does not match the candidate task-store")
-        inventory = BeadsTaskStoreReader(task_store, self.executable).list_inventory()
+        inventory = BeadsTaskStoreReader(
+            task_store, self.executable, directory=self.directory
+        ).list_inventory()
         if not inventory.available:
             raise PromotionError(
                 f"task selection could not be refreshed: {inventory.unavailable_reason}"
@@ -175,24 +403,12 @@ class PromotionExecutor:
             raise PromotionError(
                 "explicit task selection is missing or ambiguous; select one refreshed task"
             )
-        links = CandidateTaskLinkRepository(self.session)
-        prior = next(
-            (
-                link
-                for link in links.links_for_candidate(candidate.id)
-                if (link.task_store, link.external_task_key) == (store, key)
-            ),
-            None,
-        )
-        link = links.upsert_link(
-            candidate_id=candidate.id,
-            task_store=store,
-            external_task_key=key,
-            observed=selected[0],
-            closure_class=prior.closure_class if prior is not None else "unknown",
-            closure_class_source=prior.closure_class_source if prior is not None else None,
-        )
-        return link, self._show(key)
+        link = self.store.observe_promotion_link(candidate.id, selected[0])
+        if observed is None:
+            observed = self._show(key)
+        if request.primitive == "comment" and (observed.get("id") or observed.get("key")) != key:
+            raise PromotionError("selected task identity changed before release")
+        return link, observed
 
     @staticmethod
     def _split_task_key(value: str) -> tuple[str, str]:
@@ -202,9 +418,7 @@ class PromotionExecutor:
         return store, key
 
     @staticmethod
-    def _linked_class(
-        link: BacklogCandidateTaskLink | None, observed: dict[str, Any] | None
-    ) -> str:
+    def _linked_class(link: ObservedPromotionLink | None, observed: dict[str, Any] | None) -> str:
         if link is None or observed is None:
             return "none"
         if observed.get("status") != "closed":
@@ -217,7 +431,7 @@ class PromotionExecutor:
 
     @staticmethod
     def _validate_rule(
-        request: PromotionRequest, linked_class: str, existing: BacklogCandidateTaskLink | None
+        request: PromotionRequest, linked_class: str, existing: ObservedPromotionLink | None
     ) -> None:
         if request.primitive in _EXISTING_PRIMITIVES and existing is None:
             raise PromotionError("an explicit refreshed task selection is required")
@@ -225,7 +439,7 @@ class PromotionExecutor:
             raise PromotionError(
                 "completed implemented tasks may not be edited, reopened, or status-changed"
             )
-        if linked_class == "closed_unknown" and request.primitive != "related":
+        if linked_class == "closed_unknown" and request.primitive not in {"related", "comment"}:
             raise PromotionError("closed task must be classified before this promotion primitive")
         if request.primitive == "update" and request.body_file is None:
             raise PromotionError("update promotion requires --body-file")
@@ -247,6 +461,8 @@ class PromotionExecutor:
     ) -> dict[str, bytes]:
         if observed is None:
             return {}
+        if request.primitive == "comment":
+            return {field: _field_bytes(value) for field, value in observed.items()}
         fields: set[str] = set()
         if request.primitive == "update":
             fields.update({"title", "description"})
@@ -261,8 +477,16 @@ class PromotionExecutor:
     def _create_candidate_task(
         self, operation: _Operation, role: str, *, related_to: str | None = None
     ) -> str:
-        draft = render_candidate(self.session, operation.candidate.id)
-        marker = self._marker(operation.operation_id, role)
+        if operation.request.review_task_defaults:
+            candidate = self.store.backlog_review_target(str(operation.candidate.id))
+            if candidate.state not in APPROVED_CANDIDATE_STATES:
+                raise PromotionError("only accepted or edited candidates can be promoted")
+            draft = self.store.render_backlog_candidate(candidate.id, review_task=True)
+        else:
+            draft = self.store.render_backlog_candidate(
+                operation.candidate.id, allow_draft=operation.request.automatic_held
+            )
+        marker = operation.release_marker or self._marker(operation.operation_id, role)
         command = [
             "create",
             "--title",
@@ -274,12 +498,120 @@ class PromotionExecutor:
         ]
         if related_to is not None:
             command.extend(["--deps", f"relates-to:{related_to}"])
-        task_id = self._recorded_task(operation, f"create:{role}") or self._adopt_or_create(
-            marker, command
-        )
+        if operation.request.review_task_defaults:
+            command.extend(["--priority", str(REVIEW_TASK_PRIORITY), "--labels", REVIEW_TASK_LABEL])
+        elif operation.release_marker is not None:
+            command.extend(
+                [
+                    "--priority",
+                    self._release_priority(operation.candidate),
+                    "--labels",
+                    f"{REVIEW_TASK_LABEL},{RELEASE_LABEL}",
+                ]
+            )
+        if operation.request.automatic_held:
+            command.extend(
+                [
+                    "--status",
+                    "deferred",
+                    "--labels",
+                    "needs-human",
+                    "--metadata",
+                    '{"requires_approval":true,"autonomous_eligible":false}',
+                ]
+            )
+            recorded = self._recorded_task(operation, f"create:{role}")
+            if recorded is not None:
+                matches = self._marker_matches(marker)
+                if matches != [recorded]:
+                    raise PromotionError("recorded automatic promotion marker does not match")
+                task_id = recorded
+            else:
+                task_id = self._adopt_or_create(marker, command)
+            task = self._show(task_id)
+            metadata = task.get("metadata")
+            if (
+                task.get("status") != "deferred"
+                or "needs-human" not in (task.get("labels") or [])
+                or not isinstance(metadata, dict)
+                or metadata.get("requires_approval") is not True
+                or metadata.get("autonomous_eligible") is not False
+            ):
+                raise PromotionError("automatic promotion task does not have the required hold")
+        else:
+            task_id = self._recorded_task(operation, f"create:{role}") or self._adopt_or_create(
+                marker, command
+            )
         operation.markers[role] = marker
         self._record_step(operation, {"step": f"create:{role}", "task": task_id})
         return task_id
+
+    @staticmethod
+    def _is_held_task(task: dict[str, Any]) -> bool:
+        ref = task.get("external_ref")
+        labels = task.get("labels")
+        return (
+            task.get("status") == "deferred"
+            and isinstance(ref, str)
+            and ref.startswith("rumen-promotion:automatic-held")
+            and isinstance(labels, list)
+            and "needs-human" in labels
+        )
+
+    def _append_release_comment(self, operation: _Operation, release: _Release) -> bool:
+        """Resume the journaled release using the task state and the tagged comment.
+
+        After a successful update the task is open, so a retry can finish the comment
+        even if the process stopped before checkpointing the flip.
+        """
+        assert operation.existing is not None and operation.release_marker is not None
+        task_id = operation.existing.external_task_key
+        draft = self.store.render_backlog_candidate(operation.candidate.id)
+        marker = operation.release_marker
+        adopted = self._has_release_comment(task_id, marker)
+        if not adopted:
+            if release.flip_held:
+                assert operation.existing_show is not None
+                revision = operation.existing_show.get("revision")
+                if not ((isinstance(revision, str) and revision) or type(revision) is int):
+                    raise PromotionError(f"bd show did not return a revision for task {task_id}")
+                try:
+                    self._run(
+                        "update",
+                        task_id,
+                        "--if-revision",
+                        str(revision),
+                        "--status",
+                        "open",
+                        "--remove-label",
+                        "needs-human",
+                        "--priority",
+                        self._release_priority(operation.candidate),
+                    )
+                except subprocess.CalledProcessError as exc:
+                    if exc.returncode != 13:
+                        raise
+                    return False
+                self._record_step(operation, {"step": "flip", "task": task_id})
+            else:
+                self._guard_values(task_id, operation.guarded, exact=True)
+            self._run(
+                "comments",
+                "add",
+                task_id,
+                f"{marker}\n\nAccepted by {release.actor}\nRationale: {release.rationale}\n\n{draft.body}",
+            )
+        self._record_step(operation, {"step": "comment", "task": task_id, "adopted": adopted})
+        return True
+
+    def _has_release_comment(self, task_id: str, marker: str) -> bool:
+        comments = self._json_command("comments", task_id, "--json")
+        if not isinstance(comments, list) or not all(
+            isinstance(comment, dict) and isinstance(comment.get("text"), str)
+            for comment in comments
+        ):
+            raise PromotionError("bd comments did not return a JSON array of comments")
+        return any(comment["text"].partition("\n")[0] == marker for comment in comments)
 
     def _update(self, operation: _Operation) -> None:
         assert operation.existing is not None
@@ -287,7 +619,7 @@ class PromotionExecutor:
         body_file = Path(operation.request.body_file)
         if not body_file.is_file():
             raise PromotionError("--body-file must name a readable regular file")
-        draft = render_candidate(self.session, operation.candidate.id)
+        draft = self.store.render_backlog_candidate(operation.candidate.id)
         desired_body = body_file.read_text()
         current = self._show(operation.existing.external_task_key)
         if current.get("title") == draft.title and current.get("description") == desired_body:
@@ -588,33 +920,37 @@ class PromotionExecutor:
         expected = {field: operation.guarded[field] for field in fields}
         self._guard_values(task_id, expected)
 
-    def _guard_values(self, task_id: str, expected: dict[str, bytes]) -> None:
+    def _guard_values(
+        self, task_id: str, expected: dict[str, bytes], *, exact: bool = False
+    ) -> None:
         current = self._show(task_id)
-        changed = [
+        changed = {
             field
             for field, before in expected.items()
             if _field_bytes(current.get(field)) != before
-        ]
+        }
+        if exact:
+            changed.update(current.keys() ^ expected.keys())
         if changed:
             raise PromotionError(
                 f"task {task_id} changed fields {', '.join(sorted(changed))}; fresh confirmation is required"
             )
 
-    def _persist_links(self, operation: _Operation) -> list[dict[str, Any]]:
-        repo = CandidateTaskLinkRepository(self.session)
-        links: list[dict[str, Any]] = []
+    def _persist_links(self, operation: _Operation) -> list[PromotionTaskIdentity]:
+        links: list[PromotionTaskIdentity] = []
         if operation.existing is not None:
             links.append(_link_payload(operation.existing))
         for role, marker in operation.markers.items():
             task_id = self._find_marker(marker)
-            link = repo.upsert_link(
-                candidate_id=operation.candidate.id,
-                task_store=operation.task_store,
-                external_task_key=task_id,
-                relationship_role=role,
-                operation_id=operation.operation_id,
+            links.append(
+                self.store.record_promotion_link(
+                    operation.candidate.id,
+                    operation.task_store,
+                    task_id,
+                    role,
+                    operation.operation_id,
+                )
             )
-            links.append(_link_payload(link))
         return links
 
     def _after_observation(self, operation: _Operation) -> dict[str, Any] | None:
@@ -632,18 +968,19 @@ class PromotionExecutor:
         self, marker: str, command: list[str], *, expected_type: str | None = None
     ) -> str:
         """Recover one prior create, or issue exactly one new create under the lease."""
-        matches = self._marker_matches(marker)
-        if len(matches) == 1:
-            if expected_type is not None:
-                self._require_task_type(matches[0], expected_type)
-            return matches[0]
-        if len(matches) > 1:
-            raise PromotionError(f"correlation marker {marker} has multiple matching tasks")
-        self._run(*command)
-        task_id = self._find_marker(marker)
+        task_id = self._existing_marker(marker)
+        if task_id is None:
+            self._run(*command)
+            task_id = self._find_marker(marker)
         if expected_type is not None:
             self._require_task_type(task_id, expected_type)
         return task_id
+
+    def _existing_marker(self, marker: str) -> str | None:
+        matches = self._marker_matches(marker)
+        if len(matches) > 1:
+            raise PromotionError(f"correlation marker {marker} has multiple matching tasks")
+        return matches[0] if matches else None
 
     def _require_task_type(self, task_id: str, expected_type: str) -> None:
         task = self._show(task_id)
@@ -660,10 +997,10 @@ class PromotionExecutor:
                 return receipt["task"]
         return None
 
-    def _record_step(self, operation: _Operation, receipt: dict[str, Any]) -> None:
+    def _record_step(self, operation: _Operation, receipt: PromotionStepReceipt) -> None:
         if not any(existing.get("step") == receipt["step"] for existing in operation.receipts):
             operation.receipts.append(receipt)
-        CandidateTaskLinkRepository(self.session).checkpoint_operation(
+        self.store.checkpoint_promotion(
             operation.operation_id,
             step_receipts=operation.receipts,
             correlation_markers=operation.markers,
@@ -674,8 +1011,11 @@ class PromotionExecutor:
         for row in self._list(external_ref=marker):
             if row.get("external_ref") == marker:
                 task_id = row.get("id") or row.get("key")
-                if isinstance(task_id, str) and task_id:
-                    matches.append(task_id)
+                if not isinstance(task_id, str) or not task_id:
+                    raise PromotionError(
+                        f"correlation marker {marker} matched a task without an ID"
+                    )
+                matches.append(task_id)
         return matches
 
     @staticmethod
@@ -693,6 +1033,10 @@ class PromotionExecutor:
     @staticmethod
     def _payload(request: PromotionRequest, plan: dict[str, Any] | None) -> dict[str, Any]:
         payload = {name: value for name, value in asdict(request).items() if value is not None}
+        if not request.automatic_held:
+            payload.pop("automatic_held")
+        if not request.review_task_defaults:
+            payload.pop("review_task_defaults")
         if plan is not None:
             payload["approved_plan"] = plan
         return payload
@@ -721,7 +1065,17 @@ class PromotionExecutor:
             raise PromotionError(f"bd {' '.join(args)} returned malformed JSON") from exc
 
     def _run(self, *args: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run([self.executable, *args], check=True, capture_output=True, text=True)
+        command = [self.executable]
+        if self.directory is not None:
+            command.extend(["-C", str(self.directory)])
+        return subprocess.run(
+            [*command, *args],
+            check=True,
+            capture_output=True,
+            text=True,
+            cwd=self.directory,
+            env=selected_store_environment() if self.directory is not None else None,
+        )
 
 
 def _canonical_bytes(value: dict[str, Any]) -> bytes:
@@ -732,5 +1086,5 @@ def _field_bytes(value: Any) -> bytes:
     return json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
 
 
-def _link_payload(link: BacklogCandidateTaskLink) -> dict[str, Any]:
+def _link_payload(link: ObservedPromotionLink) -> PromotionTaskIdentity:
     return {"task_store": link.task_store, "external_task_key": link.external_task_key}

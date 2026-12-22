@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import logging
 import time
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
-from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
-from sqlalchemy import delete, select
 from sqlalchemy.orm import Session
 
 from rumen.classifier.tier0_rules import (
@@ -18,20 +18,10 @@ from rumen.classifier.tier0_rules import (
 )
 from rumen.classifier.tier1_embedding import DEFAULT_TAU_CLASS
 from rumen.classifier.tier2_llm import classify_tier2
-from rumen.db.engine import batched_write_mode
-from rumen.dropped_items import log_drop
 from rumen.llm import BudgetedLlmCommand, LlmCommand
-from rumen.models import (
-    ClassifierMetricSnapshot,
-    FeedItem,
-    ItemConcept,
-    SkosConcept,
-    SkosRelation,
-)
 
 if TYPE_CHECKING:
-    # Annotation only: importing it at runtime closes a cycle through rumen.classifier,
-    # so importing rumen.taxonomy.hmc.fit first would fail.
+    from rumen.models import ClassifierMetricSnapshot, FeedItem, SkosConcept
     from rumen.taxonomy.hmc.fit import FacetFitReport
 
 logger = logging.getLogger(__name__)
@@ -71,41 +61,77 @@ class ClassificationResult:
     method: str | None
 
 
-def _text_of(item: FeedItem) -> str:
+@dataclass(frozen=True, slots=True)
+class ClassificationItem:
+    id: int
+    source: str
+    url: str
+    stable_id_kind: str | None
+    title: str
+    content: str | None
+    category: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class ClassificationConcept:
+    id: int
+    facet: str
+    pref_label: str
+    status: str
+
+
+class ClassificationReads(Protocol):
+    def active_concepts(self) -> dict[str, list[ClassificationConcept]]: ...
+
+    def classification_parents(self, concept_ids: set[int]) -> dict[int, set[int]]: ...
+
+    def has_human_facet(self, item_id: int, facet: str) -> bool: ...
+
+
+class ClassificationOperations(ClassificationReads, Protocol):
+    def start_classification_pass(
+        self,
+        *,
+        report_metadata: dict[str, dict | None],
+        tau_class: float,
+        classifier_path: str | None,
+    ) -> str: ...
+
+    def complete_classification_pass(self) -> None: ...
+
+    def classification_alarms(self, threshold: float) -> list[dict]: ...
+
+    def fail_classification_pass(self, error_message: str) -> None: ...
+
+    def pending_classification_ids(self) -> list[int]: ...
+
+    def batched_classification(self) -> AbstractContextManager[None]: ...
+
+    def classification_row_attempt(self) -> AbstractContextManager[None]: ...
+
+    def classification_item(self, item_id: int) -> ClassificationItem: ...
+
+    def apply_classification(
+        self, item: ClassificationItem, result: ClassificationResult, *, drop: bool
+    ) -> tuple[str | None, bool]: ...
+
+    def commit_classification_batch(
+        self, decisions: list[FacetDecision], *, cursor: int | None
+    ) -> None: ...
+
+    def rollback_classification_batch(self) -> None: ...
+
+
+def _text_of(item: ClassificationItem) -> str:
     return f"{item.title or ''}\n{item.content or ''}".strip()
 
 
-def _active_concepts(session: Session) -> dict[str, list[SkosConcept]]:
-    result: dict[str, list[SkosConcept]] = {}
-    for concept in session.scalars(select(SkosConcept).where(SkosConcept.status == "active")):
-        result.setdefault(concept.facet, []).append(concept)
-    return result
-
-
 def _parents(session: Session, facet: str, concepts: list[SkosConcept]) -> dict[int, set[int]]:
-    ids = {concept.id for concept in concepts}
-    result: dict[int, set[int]] = {}
-    if not ids:
-        return result
-    for relation in session.scalars(
-        select(SkosRelation).where(SkosRelation.relation_type.in_(("broader", "narrower")))
-    ):
-        if relation.source_concept_id not in ids and relation.target_concept_id not in ids:
-            continue
-        child, parent = (
-            (relation.source_concept_id, relation.target_concept_id)
-            if relation.relation_type == "broader"
-            else (relation.target_concept_id, relation.source_concept_id)
-        )
-        if child not in ids:
-            continue
-        if parent not in ids:
-            # A hierarchy edge to inactive/wrong-facet data means this target cannot have a
-            # complete active parent path; make closure validation reject it.
-            result.setdefault(child, set()).add(-1)
-            continue
-        result.setdefault(child, set()).add(parent)
-    return result
+    from rumen.storage import SqlAlchemyClassificationOperations
+
+    return SqlAlchemyClassificationOperations(session).classification_parents(
+        {concept.id for concept in concepts}
+    )
 
 
 def _closure(
@@ -130,22 +156,6 @@ def _closure(
     return result if all(visit(target) for target in target_ids) else None
 
 
-def _has_human_facet(session: Session, item: FeedItem, facet: str) -> bool:
-    return (
-        session.scalar(
-            select(ItemConcept.id)
-            .where(
-                ItemConcept.item_table == "feed_items",
-                ItemConcept.item_id == item.id,
-                ItemConcept.facet == facet,
-                ItemConcept.method.startswith("human:"),
-            )
-            .limit(1)
-        )
-        is not None
-    )
-
-
 def _topic_root(concept_confidences: dict[int, float], parents: dict[int, set[int]]) -> int | None:
     """Select a closure root by confidence, then stable numeric id."""
     roots = [concept_id for concept_id in concept_confidences if not parents.get(concept_id)]
@@ -156,7 +166,7 @@ def _topic_root(concept_confidences: dict[int, float], parents: dict[int, set[in
 
 def _topic_scalar(
     assignments: list[FacetAssignment],
-    concepts: dict[int, SkosConcept],
+    concepts: Mapping[int, ClassificationConcept | SkosConcept],
     parents: dict[int, set[int]],
 ) -> tuple[str | None, float | None, str | None]:
     topic = next((assignment for assignment in assignments if assignment.facet == "topic"), None)
@@ -169,16 +179,23 @@ def _topic_scalar(
 
 
 def classify_item(
-    session: Session,
-    item: FeedItem,
+    session: Session | ClassificationReads,
+    item: FeedItem | ClassificationItem,
     *,
     reports: dict[str, FacetFitReport] | None = None,
     llm_command: LlmCommand | None = None,
     tau_class: float = DEFAULT_TAU_CLASS,
 ) -> ClassificationResult:
     """Evaluate each active facet independently. This function does not mutate the item."""
+    if isinstance(session, Session):
+        from rumen.storage import SqlAlchemyClassificationOperations, project_item
+
+        session = SqlAlchemyClassificationOperations(session)
+        by_facet = session.active_concepts()
+        item = project_item(item)
+    else:
+        by_facet = session.active_concepts()
     reports = reports or {}
-    by_facet = _active_concepts(session)
     tier0_input = Tier0Input(item.source, item.url, item.stable_id_kind, item.content)
     symbolic = classify_tier0(tier0_input)
     expected_tier0_facets = tier0_expected_facets(tier0_input)
@@ -188,10 +205,10 @@ def classify_item(
     topic_parents: dict[int, set[int]] = {}
     for facet in sorted(set(by_facet) | set(reports) | set(symbolic)):
         concepts = by_facet.get(facet, [])
-        if not concepts or _has_human_facet(session, item, facet):
+        if not concepts or session.has_human_facet(item.id, facet):
             continue
         concept_by_label = {concept.pref_label.lower(): concept for concept in concepts}
-        parents = _parents(session, facet, concepts)
+        parents = session.classification_parents({concept.id for concept in concepts})
         if facet == "topic":
             topic_parents = parents
         targets = symbolic.get(facet, ())
@@ -211,8 +228,6 @@ def classify_item(
                 decisions.append(FacetDecision(facet, tier0_resolved=True))
                 continue
         report = reports.get(facet)
-        # Compute raw_scores() once and reuse it for both the accept/reject gate and telemetry —
-        # assign_for_tier1()/assign() would otherwise recompute it, doubling the embedding call.
         scores_map = (
             report.classifier.raw_scores(_text_of(item))
             if report is not None and report.tier1_eligible and report.classifier is not None
@@ -292,31 +307,9 @@ def classify_item(
 
 
 def _replace_facet(session: Session, item: FeedItem, assignment: FacetAssignment) -> None:
-    if assignment.method.startswith(("bootstrap:", "human:")):
-        raise ClassificationError("live HMC method must not use bootstrap: or human: provenance")
-    if assignment.method not in {"rule", "hmc", "llm"}:
-        raise ClassificationError(f"invalid live classification method {assignment.method!r}")
-    if _has_human_facet(session, item, assignment.facet):
-        return
-    session.execute(
-        delete(ItemConcept).where(
-            ItemConcept.item_table == "feed_items",
-            ItemConcept.item_id == item.id,
-            ItemConcept.facet == assignment.facet,
-            ~ItemConcept.method.startswith("human:"),
-        )
-    )
-    session.add_all(
-        ItemConcept(
-            item_table="feed_items",
-            item_id=item.id,
-            concept_id=concept_id,
-            facet=assignment.facet,
-            confidence=confidence,
-            method=assignment.method,
-        )
-        for concept_id, confidence in assignment.concept_confidences.items()
-    )
+    from rumen.storage import replace_facet
+
+    replace_facet(session, item, assignment)
 
 
 def classify_pending(
@@ -332,101 +325,58 @@ def classify_pending(
     metric_snapshot: ClassifierMetricSnapshot | None = None,
 ) -> dict[str, int]:
     """Classify eligible rows, atomically persisting each row within D-14 commit batches."""
-    eligibility = [
-        FeedItem.status == "active",
-        FeedItem.facets_classified_at.is_(None),
-    ]
-    if metric_snapshot is not None:
-        eligibility.extend(
-            (
-                FeedItem.id > metric_snapshot.processed_item_cursor,
-                FeedItem.id <= metric_snapshot.eligibility_high_water_id,
-            )
-        )
-    rows = session.scalars(
-        select(FeedItem)
-        .where(
-            *eligibility,
-        )
-        .order_by(FeedItem.id)
-    ).all()
+    from rumen.storage import SqlAlchemyClassificationOperations
+
+    operations = SqlAlchemyClassificationOperations(session, metric_snapshot)
+    return classify_pending_items(
+        operations,
+        reports=reports,
+        llm_command=llm_command,
+        tau_class=tau_class,
+        out_of_scope=out_of_scope,
+        commit_batch_size=commit_batch_size,
+        classify_write_max_attempts=classify_write_max_attempts,
+        classify_write_retry_backoff_seconds=classify_write_retry_backoff_seconds,
+    )
+
+
+def classify_pending_items(
+    operations: ClassificationOperations,
+    *,
+    reports: dict[str, FacetFitReport] | None = None,
+    llm_command: LlmCommand | None = None,
+    tau_class: float = DEFAULT_TAU_CLASS,
+    out_of_scope: frozenset[str] = frozenset(),
+    commit_batch_size: int = 500,
+    classify_write_max_attempts: int = 3,
+    classify_write_retry_backoff_seconds: float = 1.0,
+) -> dict[str, int]:
+    item_ids = operations.pending_classification_ids()
     counts = {"rule": 0, "embedding": 0, "llm": 0, "unclassified": 0, "dropped": 0}
     since_commit = 0
     batch_decisions: list[FacetDecision] = []
-    batch_cursor = metric_snapshot.processed_item_cursor if metric_snapshot is not None else 0
-    with batched_write_mode(session):
-        for row in rows:
-            row_counts = counts.copy()
+    batch_cursor = None
+    with operations.batched_classification():
+        for item_id in item_ids:
             for attempt_index in range(classify_write_max_attempts):
                 try:
-                    with session.begin_nested():
-                        source_category = row.category not in (None, "unclassified")
+                    with operations.classification_row_attempt():
+                        item = operations.classification_item(item_id)
                         result = classify_item(
-                            session,
-                            row,
+                            operations,
+                            item,
                             reports=reports,
                             llm_command=llm_command,
                             tau_class=tau_class,
                         )
-                        # A retry replaces the complete non-human projection, including facets that
-                        # remain unresolved this time; human facets are authoritative and untouched.
-                        session.execute(
-                            delete(ItemConcept).where(
-                                ItemConcept.item_table == "feed_items",
-                                ItemConcept.item_id == row.id,
-                                ~ItemConcept.method.startswith("human:"),
-                            )
+                        method, dropped = operations.apply_classification(
+                            item, result, drop=result.category in out_of_scope
                         )
-                        for assignment in result.assignments:
-                            _replace_facet(session, row, assignment)
-                        if source_category:
-                            row.classification_confidence, row.classification_method = (
-                                None,
-                                "source",
-                            )
-                        elif result.category is None:
-                            (
-                                row.category,
-                                row.classification_confidence,
-                                row.classification_method,
-                            ) = (
-                                "unclassified",
-                                None,
-                                None,
-                            )
-                            counts["unclassified"] += 1
-                        else:
-                            (
-                                row.category,
-                                row.classification_confidence,
-                                row.classification_method,
-                            ) = (
-                                result.category,
-                                result.confidence,
-                                result.method,
-                            )
-                            counts["embedding" if result.method == "hmc" else result.method] += 1
-                            if result.category in out_of_scope:
-                                log_drop(
-                                    session,
-                                    source=row.source,
-                                    source_id=row.source_id,
-                                    url=row.url,
-                                    title=row.title,
-                                    reason="classified_out_of_scope",
-                                    drop_confidence=result.confidence or 0.0,
-                                )
-                                row.status = "dropped"
-                                counts["dropped"] += 1
-                        if not any(decision.tier2_budget_refused for decision in result.decisions):
-                            row.facets_classified_at = datetime.now(UTC)
-                        session.flush()
                     break
                 except Exception as exc:
-                    counts = row_counts.copy()
                     attempts = attempt_index + 1
                     if attempts == classify_write_max_attempts:
-                        session.rollback()
+                        operations.rollback_classification_batch()
                         raise ClassificationError(
                             "classification batch rolled back after write failure "
                             f"after {attempts} attempts"
@@ -434,32 +384,26 @@ def classify_pending(
                     backoff_seconds = classify_write_retry_backoff_seconds * (2**attempt_index)
                     logger.warning(
                         "classification write failed for item %s on attempt %s/%s; retrying in %s seconds: %s",
-                        row.id,
+                        item_id,
                         attempts,
                         classify_write_max_attempts,
                         backoff_seconds,
                         exc,
                     )
                     time.sleep(backoff_seconds)
+            if method is not None:
+                counts["embedding" if method == "hmc" else method] += 1
+            if dropped:
+                counts["dropped"] += 1
             since_commit += 1
             batch_decisions.extend(result.decisions)
-            batch_cursor = row.id
+            batch_cursor = item_id
             if since_commit >= commit_batch_size:
-                if metric_snapshot is not None:
-                    from rumen.classifier.metrics import accumulate_decisions
-
-                    accumulate_decisions(metric_snapshot, batch_decisions, cursor=batch_cursor)
-                    session.flush()
-                session.commit()
+                operations.commit_classification_batch(batch_decisions, cursor=batch_cursor)
                 since_commit = 0
                 batch_decisions = []
         if since_commit:
-            if metric_snapshot is not None:
-                from rumen.classifier.metrics import accumulate_decisions
-
-                accumulate_decisions(metric_snapshot, batch_decisions, cursor=batch_cursor)
-                session.flush()
-            session.commit()
-        elif not rows:
-            session.commit()
+            operations.commit_classification_batch(batch_decisions, cursor=batch_cursor)
+        elif not item_ids:
+            operations.commit_classification_batch([], cursor=None)
     return counts

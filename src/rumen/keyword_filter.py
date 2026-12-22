@@ -4,7 +4,7 @@ Applies the ``feed_keywords`` inclusion + suppression lists:
 
 - **Keyword-scored sources** (GitHub/HF/Reddit/HN — anything not in ``bypass_sources``)
   drop when they match **zero** inclusion keywords.
-- **Bookmarks bypass** the inclusion drop (already user-curated) but are still annotated
+- **Bookmarks and personal Likes bypass** the inclusion drop but are still annotated
   with any inclusion keywords they match.
 - A **suppress** match drops an item of **any** source, even if it also matched an
   inclusion keyword.
@@ -21,14 +21,41 @@ keyword-scored items). Suppression always applies regardless.
 
 from __future__ import annotations
 
-from sqlalchemy import select
+from typing import Protocol
+
 from sqlalchemy.orm import Session
 
-from rumen.db.engine import batched_write_mode
-from rumen.dropped_items import log_drop
-from rumen.models import FeedItem, FeedKeyword
+from rumen.adapters.bookmarks import BOOKMARKS_SOURCE, is_bookmarks_source
+from rumen.adapters.likes import LIKES_SOURCE
+from rumen.models import FeedKeyword
 
-_BYPASS_SOURCES = frozenset({"bookmarks"})
+_BYPASS_SOURCES = frozenset({BOOKMARKS_SOURCE, LIKES_SOURCE})
+
+
+def bypasses_inclusion(source: str, bypass_sources: frozenset[str]) -> bool:
+    return source in bypass_sources or (
+        BOOKMARKS_SOURCE in bypass_sources and is_bookmarks_source(source)
+    )
+
+
+def list_keywords(session: Session) -> list[FeedKeyword]:
+    from rumen.storage import _list_keywords
+
+    return _list_keywords(session)
+
+
+def save_keyword(
+    session: Session, keyword: str, keyword_type: str, *, keyword_id: int | None = None
+) -> FeedKeyword:
+    from rumen.storage import _save_keyword
+
+    return _save_keyword(session, keyword, keyword_type, keyword_id=keyword_id)
+
+
+def remove_keyword(session: Session, keyword_id: int) -> None:
+    from rumen.storage import _remove_keyword
+
+    return _remove_keyword(session, keyword_id)
 
 
 def _matches(text: str, keywords: list[str]) -> list[str]:
@@ -48,54 +75,57 @@ def apply_keyword_filter(
     Commits every ``commit_batch_size`` items (design D-14) so progress is durable across
     interruption.
     """
-    inclusion = list(
-        session.scalars(select(FeedKeyword.keyword).where(FeedKeyword.keyword_type == "include"))
-    )
-    suppress = list(
-        session.scalars(select(FeedKeyword.keyword).where(FeedKeyword.keyword_type == "suppress"))
-    )
+    from rumen.storage import SqlAlchemyCurationStore
 
+    with SqlAlchemyCurationStore(session).keyword_filter() as operations:
+        return filter_keywords(
+            operations,
+            open_when_empty=open_when_empty,
+            bypass_sources=bypass_sources,
+            commit_batch_size=commit_batch_size,
+        )
+
+
+class KeywordFilterOperations(Protocol):
+    def apply_keyword_batch(
+        self,
+        *,
+        open_when_empty: bool,
+        bypass_sources: frozenset[str],
+        commit_batch_size: int,
+    ) -> tuple[dict[str, int], bool]: ...
+
+
+def filter_keywords(
+    operations: KeywordFilterOperations,
+    *,
+    open_when_empty: bool = True,
+    bypass_sources: frozenset[str] = _BYPASS_SOURCES,
+    commit_batch_size: int = 500,
+) -> dict[str, int]:
     counts = {"kept": 0, "dropped_keyword_miss": 0, "dropped_suppressed": 0}
-    # expire_on_commit=False: without it, each batched commit expires every loaded row and the
-    # next `item.title`/`.content` access re-fetches it one-at-a-time over the network.
-    with batched_write_mode(session):
-        for i, item in enumerate(
-            session.scalars(select(FeedItem).where(FeedItem.status != "dropped")).all(), start=1
-        ):
-            text = f"{item.title or ''} {item.content or ''}"
-            matched_inclusion = _matches(text, inclusion)
-            item.matched_keywords = matched_inclusion or None
-
-            # Suppression drops any source.
-            if _matches(text, suppress):
-                _drop(session, item, "suppressed")
-                counts["dropped_suppressed"] += 1
-            # Inclusion drop applies only to keyword-scored (non-bypass) sources.
-            elif (
-                item.source not in bypass_sources
-                and not matched_inclusion
-                and (inclusion or not open_when_empty)
-            ):
-                _drop(session, item, "keyword_miss")
-                counts["dropped_keyword_miss"] += 1
-            else:
-                counts["kept"] += 1
-
-            if i % commit_batch_size == 0:
-                session.commit()
-
-        session.commit()
+    done = False
+    while not done:
+        batch_counts, done = operations.apply_keyword_batch(
+            open_when_empty=open_when_empty,
+            bypass_sources=bypass_sources,
+            commit_batch_size=commit_batch_size,
+        )
+        for key, value in batch_counts.items():
+            counts[key] += value
     return counts
 
 
-def _drop(session: Session, item: FeedItem, reason: str) -> None:
-    log_drop(
-        session,
-        source=item.source,
-        source_id=item.source_id,
-        url=item.url,
-        title=item.title,
-        reason=reason,
-        drop_confidence=1.0,
-    )
-    item.status = "dropped"
+def evaluate_keyword_rules(
+    text: str,
+    inclusion: list[str],
+    suppress: list[str],
+    *,
+    require_match: bool,
+) -> tuple[list[str], str | None]:
+    matched_inclusion = _matches(text, inclusion)
+    if _matches(text, suppress):
+        return matched_inclusion, "suppressed"
+    if require_match and not matched_inclusion:
+        return matched_inclusion, "keyword_miss"
+    return matched_inclusion, None

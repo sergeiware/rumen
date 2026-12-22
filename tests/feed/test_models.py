@@ -276,7 +276,6 @@ def test_digest_entities_unique_and_rank_roundtrip(session) -> None:
     stored = session.query(DigestEntity).one()
     assert stored.rank == 3
 
-    # UNIQUE(digest_id, topic_entity_id)
     session.add(DigestEntity(digest_id=digest.id, topic_entity_id=entity.id, rank=4))
     with pytest.raises(IntegrityError):
         session.commit()
@@ -294,7 +293,6 @@ def test_topic_entity_embedding_roundtrip_and_updated_at_autoset(session, migrat
     reloaded = session.get(TopicEntity, entity.id)
     assert reloaded.embedding == blob
 
-    # onupdate bumps updated_at on mutation.
     reloaded.source_count = 5
     session.commit()
     assert reloaded.updated_at >= first_updated
@@ -321,7 +319,6 @@ def test_feed_items_d8_d12_columns_and_unique_source(session) -> None:
     assert stored.stable_id_value == "o/r"
     assert stored.classification_method == "rule"
 
-    # UNIQUE(source, source_id)
     session.add(
         FeedItem(
             source="github_releases", source_id="v1.0.0", url="x", title="dup", published_at=_now()
@@ -468,7 +465,6 @@ def test_feed_run_source_state_migration_round_trip(migrated_engine) -> None:
 
 
 def test_feed_feedback_fk_enforced(session) -> None:
-    # Failure path: FK to a non-existent topic_entity_id must raise (SQLite pragma on).
     session.add(FeedFeedback(topic_entity_id=999999, rating=1))
     with pytest.raises(IntegrityError):
         session.commit()

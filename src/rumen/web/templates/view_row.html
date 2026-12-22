@@ -1,0 +1,10 @@
+<li id="view-{{ saved.id }}">
+  {% set rename_url = url_for('change_view', view_id=saved.id, action='rename').path %}
+  <form class="filters" method="post" action="{{ rename_url }}" hx-post="{{ rename_url }}"
+        hx-target="closest li" hx-swap="outerHTML">
+    <label>View name <input name="name" value="{{ saved.name }}" required></label>
+    <button type="submit">Rename</button>
+    <button type="button" hx-post="{{ url_for('change_view', view_id=saved.id, action='delete').path }}"
+            hx-confirm="Delete the view ‘{{ saved.name }}’?">Delete</button>
+  </form>
+</li>

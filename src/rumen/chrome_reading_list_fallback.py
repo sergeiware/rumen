@@ -77,7 +77,6 @@ def run_offline_fallback_gate(inventory_path: str | Path) -> OfflineFallbackGate
     return OfflineFallbackGateReport(
         fixtures=results,
         overall_feasible=all(result.feasible for result in results),
-        # T-05 establishes evidence only. Activation requires the plan's separate human gate.
         fallback_enabled=False,
         live_leveldb_opened=False,
     )

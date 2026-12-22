@@ -166,7 +166,7 @@ class FallbackLlmCommand:
                         len(self.commands),
                         exc,
                     )
-        assert last_exc is not None  # commands is non-empty, so the loop ran at least once
+        assert last_exc is not None
         raise last_exc
 
     def execute(self, prompt: str) -> LlmExecution:
@@ -184,7 +184,7 @@ class FallbackLlmCommand:
                         "LLM backend %d/%d failed (%s) — falling to the next tier",
                         index + 1,
                         len(self.commands),
-                        exc,
+                        type(exc).__name__,
                     )
         assert last_exc is not None
         raise last_exc

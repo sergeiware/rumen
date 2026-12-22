@@ -77,6 +77,7 @@ class PaperpileAdapter:
                                 metadata={
                                     "identifiers": identifiers,
                                     "citation_key": data.get("citation_key"),
+                                    "venue": data.get("venue"),
                                     "folders": data.get("folders", []),
                                     "labels": data.get("labels", []),
                                     "attachments": data.get("attachments", []),

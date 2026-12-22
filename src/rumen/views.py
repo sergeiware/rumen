@@ -9,11 +9,18 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import Text, exists, func, select
+from sqlalchemy import Select, Text, exists, func, or_, select
 from sqlalchemy.dialects.postgresql import array
 from sqlalchemy.orm import Session
 
-from rumen.models import FeedItem, FeedView, ItemConcept, SkosConcept, SkosRelation
+from rumen.models import (
+    FeedItem,
+    FeedView,
+    ItemConcept,
+    SkosConcept,
+    SkosRelation,
+    TopicEntity,
+)
 
 
 class UnknownViewError(ValueError):
@@ -80,10 +87,41 @@ def _tag_overlap_clause(session: Session, tags: list[str]):
 
 
 def get_view(session: Session, name: str) -> FeedView:
-    view = session.scalars(select(FeedView).where(FeedView.name == name)).first()
-    if view is None:
-        raise UnknownViewError(f"no such view: {name!r}")
-    return view
+    from rumen.storage import _get_view
+
+    return _get_view(session, name)
+
+
+def list_views(session: Session) -> list[FeedView]:
+    from rumen.storage import _list_views
+
+    return _list_views(session)
+
+
+def create_view(session: Session, name: str, *, category: str = "", source: str = "") -> FeedView:
+    from rumen.storage import _create_view
+
+    return _create_view(session, name, category=category, source=source)
+
+
+def rename_view(session: Session, view_id: int, name: str) -> FeedView:
+    from rumen.storage import _rename_view
+
+    return _rename_view(session, view_id, name)
+
+
+def delete_view(session: Session, view_id: int) -> None:
+    from rumen.storage import _delete_view
+
+    return _delete_view(session, view_id)
+
+
+def get_item_feedback(
+    session: Session, items: list[FeedItem]
+) -> dict[int, tuple[float | None, int | None]]:
+    from rumen.storage import _get_item_feedback
+
+    return _get_item_feedback(session, items)
 
 
 def filter_items(
@@ -94,14 +132,34 @@ def filter_items(
     source: str | None = None,
     since: datetime | None = None,
     limit: int | None = None,
+    query: str | None = None,
+    sort_by: str | None = None,
 ) -> list[FeedItem]:
-    """Return items matching a named view or ad-hoc filters (presentation-layer).
+    from rumen.storage import _filter_items
 
-    A view's ``filter_json`` (``{category:[...], source:[...], since:..., facets:{...},
-    tags:[...]}``) is applied when ``view_name`` is given; otherwise the ad-hoc
-    ``category``/``source``/``since`` apply. An empty filter (the ``All`` view) returns the
-    full corpus.
-    """
+    return _filter_items(
+        session,
+        view_name=view_name,
+        category=category,
+        source=source,
+        since=since,
+        limit=limit,
+        query=query,
+        sort_by=sort_by,
+    )
+
+
+def _filtered_items_statement(
+    session: Session,
+    *,
+    view_name: str | None = None,
+    category: str | None = None,
+    source: str | None = None,
+    since: datetime | None = None,
+    limit: int | None = None,
+    query: str | None = None,
+    sort_by: str | None = None,
+) -> Select[tuple[FeedItem]]:
     categories: list[str] | None = None
     sources: list[str] | None = None
     facets: dict[str, list[int]] = {}
@@ -130,6 +188,13 @@ def filter_items(
         stmt = stmt.where(FeedItem.source.in_(sources))
     if since is not None:
         stmt = stmt.where(FeedItem.published_at >= since)
+    if query:
+        stmt = stmt.where(
+            or_(
+                FeedItem.title.icontains(query, autoescape=True),
+                FeedItem.content.icontains(query, autoescape=True),
+            )
+        )
     for facet, concept_ids in facets.items():
         accepted_ids: set[int] = set()
         if isinstance(concept_ids, list):
@@ -156,7 +221,13 @@ def filter_items(
         "classification_confidence": FeedItem.classification_confidence,
         "source": FeedItem.source,
     }
-    if sort_json:
+    if sort_by is not None:
+        sort_json = {"by": sort_by, "dir": "asc" if sort_by == "source" else "desc"}
+    if sort_by == "score":
+        stmt = stmt.outerjoin(TopicEntity, FeedItem.topic_entity_id == TopicEntity.id).order_by(
+            TopicEntity.relevance_score.desc().nulls_last()
+        )
+    elif sort_json:
         by = sort_json.get("by")
         column = sortable.get(by)
         if column is None:
@@ -166,6 +237,10 @@ def filter_items(
         )
     else:
         stmt = stmt.order_by(FeedItem.published_at.desc())
+    if sort_by is not None:
+        if sort_by != "published_at":
+            stmt = stmt.order_by(FeedItem.published_at.desc())
+        stmt = stmt.order_by(FeedItem.id.desc())
     if limit is not None:
         stmt = stmt.limit(limit)
-    return list(session.scalars(stmt))
+    return stmt

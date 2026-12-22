@@ -9,7 +9,6 @@ from sqlalchemy.orm import Session
 from rumen.embeddings import decode_embedding, encode_embedding
 from rumen.models import FeedItem, ItemConcept, MergeCandidate, MergeLog, TopicEntity
 
-# Survivorship authority: primary source > crawled article > social pointer.
 _SOURCE_AUTHORITY = {
     "github_releases": 3,
     "npm_registry": 3,
@@ -58,12 +57,10 @@ def recompute_entity(
     items = _entity_items(session, entity.id) if items is None else items
     if not items:
         return
-    # Survivorship: highest authority, ties → earliest published.
     survivor = min(items, key=lambda i: (-_authority(i.source), i.published_at))
     entity.canonical_title = survivor.title
     entity.canonical_url = survivor.canonical_url or survivor.url
 
-    # Resolved identity = any constituent that carries a stable id.
     with_id = next((i for i in items if i.stable_id_value), None)
     if with_id is not None:
         entity.stable_id_kind = with_id.stable_id_kind
@@ -89,9 +86,6 @@ def _project_facet_survivorship(
     session: Session, entity: TopicEntity, items: list[FeedItem]
 ) -> None:
     """Project each constituent's multi-label facets by union, unless humans own the facet."""
-    # The live classifier only creates a topic projection together with a derived scalar
-    # category. Avoid an extra item_concepts round-trip for raw, still-unclassified pointers
-    # in the grouping hot path.
     if not any(item.category and item.category != "unclassified" for item in items):
         return
     labels = session.scalars(
@@ -225,7 +219,17 @@ def record_non_duplicate(
     session: Session, entity_a: TopicEntity, entity_b: TopicEntity, *, resolved_by: str
 ) -> None:
     """Record a pair as ``non_duplicate`` (rejected) so it never re-merges automatically."""
-    lo, hi = sorted((entity_a.id, entity_b.id))
+    from rumen.storage import SqlAlchemyCurationStore
+
+    SqlAlchemyCurationStore(session).reject_group_pair(
+        entity_a.id, entity_b.id, resolved_by=resolved_by
+    )
+
+
+def _record_non_duplicate(
+    session: Session, entity_a_id: int, entity_b_id: int, *, resolved_by: str
+) -> None:
+    lo, hi = sorted((entity_a_id, entity_b_id))
     existing = session.scalars(
         select(MergeCandidate).where(
             MergeCandidate.entity_a_id == lo, MergeCandidate.entity_b_id == hi
@@ -253,6 +257,12 @@ def unmerge_item(session: Session, item: FeedItem) -> TopicEntity:
     centroid / source_count, leaves ``feed_feedback`` on the surviving entity, and records
     the pair ``non_duplicate`` (no auto re-merge). ``feed_feedback`` stays with the survivor.
     """
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return SqlAlchemyCurationStore(session).legacy_split_group_item(item)
+
+
+def _unmerge_item(session: Session, item: FeedItem) -> TopicEntity:
     original = session.get(TopicEntity, item.topic_entity_id)
     session.add(
         MergeLog(
@@ -276,7 +286,7 @@ def unmerge_item(session: Session, item: FeedItem) -> TopicEntity:
     session.flush()
     recompute_entity(session, original)
     recompute_entity(session, fresh)
-    record_non_duplicate(session, original, fresh, resolved_by="human")
+    _record_non_duplicate(session, original.id, fresh.id, resolved_by="human")
     return fresh
 
 

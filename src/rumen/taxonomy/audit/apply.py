@@ -45,6 +45,20 @@ def apply_proposal(
     audit_run_id: str,
     actor: str = "system:taxonomy-audit",
 ) -> TaxonomyRevision:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return SqlAlchemyCurationStore(session).legacy_apply_proposal(
+        proposal, audit_run_id=audit_run_id, actor=actor
+    )
+
+
+def _apply_proposal(
+    session: Session,
+    proposal: AuditProposal,
+    *,
+    audit_run_id: str,
+    actor: str = "system:taxonomy-audit",
+) -> TaxonomyRevision:
     """Apply one validated proposal and write exactly one reversible audit revision."""
     affected_ids = set(proposal.concept_ids)
     before = snapshot_state(session, affected_ids)
@@ -65,7 +79,7 @@ def apply_proposal(
         _apply_prune(session, concepts)
     elif proposal.op_type == "add":
         affected_ids.update(_apply_deepen(session, concepts, proposal))
-    else:  # validation keeps this unreachable; retain a guard at the mutation boundary.
+    else:
         raise ValueError(f"unsupported taxonomy audit operation: {proposal.op_type}")
 
     session.flush()
@@ -104,8 +118,6 @@ def restore_state(session: Session, state: dict[str, Any], *, scope_ids: set[int
     if linked_obsolete is not None:
         raise ValueError("rollback refuses to delete a concept with item_concepts links")
 
-    # Relations are not link targets and can be restored exactly.  Remove every relation
-    # touching this operation's scope before recreating the captured pre-edit relations.
     for relation in session.scalars(
         select(SkosRelation).where(
             SkosRelation.source_concept_id.in_(scope_ids)
@@ -181,7 +193,7 @@ def _apply_consolidate(
     session: Session, concepts: dict[int, SkosConcept], proposal: AuditProposal
 ) -> None:
     target_id = proposal.target_concept_id
-    assert target_id is not None  # proposal validation enforces this
+    assert target_id is not None
     for concept_id in proposal.concept_ids:
         if concept_id == target_id:
             continue
@@ -200,8 +212,6 @@ def _apply_consolidate(
                     relation_type="useFor",
                 )
             )
-        # Keep both opaque concept ids and their item assignments alive.  Marking the
-        # alias deprecated means future classifiers can prefer the target without data loss.
         concepts[concept_id].status = "deprecated"
 
 
@@ -209,7 +219,7 @@ def _apply_relabel(
     session: Session, concepts: dict[int, SkosConcept], proposal: AuditProposal
 ) -> None:
     concept = concepts[proposal.concept_ids[0]]
-    assert proposal.pref_label is not None  # proposal validation enforces this
+    assert proposal.pref_label is not None
     concept.pref_label = proposal.pref_label
     if proposal.target_concept_id is not None and proposal.target_concept_id != concept.id:
         if proposal.target_concept_id not in concepts:
@@ -232,8 +242,6 @@ def _apply_relabel(
 
 
 def _apply_prune(session: Session, concepts: dict[int, SkosConcept]) -> None:
-    # D-23's non-destructive bias applies whether or not a concept happens to have
-    # assignments today.  In particular, this is never a DELETE for linked concepts.
     for concept in concepts.values():
         if session.scalar(
             select(ItemConcept.id).where(ItemConcept.concept_id == concept.id).limit(1)

@@ -1,0 +1,50 @@
+$ python -m beads_curate check --json --item $SCRATCH/item-review.json --beads-dir $SCRATCH/store
+exit code: 4
+--- stdout
+{
+  "schema": "curation-check/1",
+  "verdict": "review",
+  "reason": "near_duplicate",
+  "duplicate_of": null,
+  "findings": [
+    {
+      "kind": "near_duplicate",
+      "target": {
+        "store": "PRB",
+        "key": "PRB-aua"
+      },
+      "score": 0.714,
+      "detail": "token similarity"
+    },
+    {
+      "kind": "suggested_relates_to",
+      "target": {
+        "store": "PRB",
+        "key": "PRB-29e"
+      },
+      "score": 0.286,
+      "detail": "shared terms"
+    },
+    {
+      "kind": "suggested_parent",
+      "target": {
+        "store": "PRB",
+        "key": "PRB-29e"
+      },
+      "score": 3.0,
+      "detail": "shared anchor terms"
+    },
+    {
+      "kind": "missing_sections",
+      "target": null,
+      "score": null,
+      "detail": "missing: Acceptance Criteria"
+    }
+  ],
+  "inventory": {
+    "store": "PRB",
+    "checked_at": "2026-12-14T14:08:48.223697Z",
+    "complete": true
+  }
+}
+--- stderr

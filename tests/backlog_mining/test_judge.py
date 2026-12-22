@@ -225,3 +225,12 @@ def test_judge_when_terminal_backend_raises_or_budget_is_spent_then_abstains() -
         .outcome
         == "abstained"
     )
+
+
+def test_judge_prompts_specify_required_validation_schema_fields() -> None:
+    gen = LlmActionabilityJudge._generator_prompt_content()
+    for token in ("outcome", "claims", "evidence_id", "claim_ids", "acceptance_criteria"):
+        assert token in gen
+    ev = LlmActionabilityJudge._evaluator_prompt_content()
+    assert "approved" in ev
+    assert "JSON" in ev

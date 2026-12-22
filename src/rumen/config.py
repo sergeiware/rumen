@@ -7,20 +7,23 @@ specifics (paths, package lists) — those live in the operator's config file.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
 import re
 import tempfile
+import tomllib
 import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import partial
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from rumen.adapters.base import ChangeSourceAdapter, SourceAdapter
-from rumen.adapters.bookmarks import BookmarksAdapter
+from rumen.adapters.bookmarks import BOOKMARKS_SOURCE, BookmarksAdapter
 from rumen.adapters.chrome_bookmarks import ChromeBookmarksAdapter
 from rumen.adapters.chrome_reading_list import ChromeReadingListAdapter
 from rumen.adapters.github_releases import GitHubReleasesAdapter
@@ -28,6 +31,8 @@ from rumen.adapters.github_repository import GitHubRepositoryAdapter
 from rumen.adapters.github_stars import GitHubStarredAdapter, GitHubStarredListAdapter
 from rumen.adapters.hacker_news import HackerNewsAdapter
 from rumen.adapters.hf_daily_papers import HfDailyPapersAdapter
+from rumen.adapters.likes import X_HANDLE, LikesAdapter
+from rumen.adapters.likes_cdp import DEFAULT_CDP_CLIENT, open_likes_pages
 from rumen.adapters.npm_registry import NpmRegistryAdapter
 from rumen.adapters.paperpile import PaperpileAdapter
 from rumen.adapters.reddit import RedditSavedAdapter
@@ -42,7 +47,7 @@ from rumen.chrome_reading_list import (
     ChromeReadingListSourceConfig,
 )
 from rumen.llm import FallbackLlmCommand, LlmCommand, SubprocessLlmCommand
-from rumen.source_maintenance import SourceMaintainer
+from rumen.source_maintenance import StoreSourceMaintainer
 
 logger = logging.getLogger(__name__)
 
@@ -89,80 +94,78 @@ class StorageConfig:
     backend: str = "sqlalchemy"
 
 
+@dataclass(frozen=True, slots=True)
+class WebConfig:
+    auth_token: str | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class DigestEmailConfig:
+    recipient: str = field(default="", repr=False)
+    sender: str = field(default="", repr=False)
+    transport: str = field(default="", repr=False)
+
+
 @dataclass(slots=True)
 class PipelineConfig:
     database: DatabaseConfig = field(default_factory=DatabaseConfig)
     storage: StorageConfig = field(default_factory=StorageConfig)
     adapters: list[SourceAdapter | ChangeSourceAdapter] = field(default_factory=list)
-    source_maintainers: list[SourceMaintainer] = field(default_factory=list)
-    # Retained for connector diagnostics and native-host installation tooling; enabled
-    # sources also create a normal SourceAdapter below.
+    source_maintainers: list[StoreSourceMaintainer] = field(default_factory=list)
     chrome_reading_list_sources: list[ChromeReadingListSourceConfig] = field(default_factory=list)
     llm_command: LlmCommand | None = None
-    # D-16/T-21: resolved only from AI_HOST; never inferred from a machine name.
     ai_host: str | None = None
-    # Validated host-local Ollama command specs, retained for opt-in digest polish.
     local_llm_by_host: dict[str, dict] = field(default_factory=dict)
     out_of_scope: frozenset[str] = frozenset()
     digest_top_n: int = 20
-    # D-17/T-19 extractive digest: lower-cased top-level topic ``pref_label``→section overrides
-    # (falling back to the same-shaped legacy category keys) layered over built-in defaults.
     digest_section_map: dict[str, str] = field(default_factory=dict)
-    # Safeguard ceiling on Tier-2 LLM calls per run (Tier-2 should fire rarely; a spike
-    # means a routing bug — cap it rather than drain the backend / quota).
+    digest_email: DigestEmailConfig = field(default_factory=DigestEmailConfig)
+    title_pregeneration_relevance_threshold: float = 0.25
+    title_pregeneration_max_entities: int = 60
+    title_pregeneration_max_llm_calls: int = 20
     max_llm_calls: int = 200
-    # Incremental-durability batch size (design D-14): every pipeline stage commits after
-    # this many rows so an interrupted run keeps completed batches and resumes (idempotent).
     commit_batch_size: int = 500
-    # Per-row write retries give transient failures a bounded chance to recover without
-    # abandoning the remainder of the classification pass.
     classify_write_max_attempts: int = 3
     classify_write_retry_backoff_seconds: float = 1.0
-    # LLM subprocess timeout (seconds) for the config-driven command (Tier-2 + digest).
     llm_timeout: float = 120.0
-    # Path to the persisted per-facet HMC bundle directory from `rumen fit-classifier`. An absent
-    # bundle intentionally leaves facets to Tier-0 plus their constrained Tier-2 fallback.
     classifier_path: str | None = None
-    # D-15 operator alarm threshold for a completed facet-decision escalation rate.
+    tier1_embedder: str = "default"
     classifier_escalation_alarm_threshold: float = 0.25
-    # CAP's published data is CC BY-NC-SA 4.0.  Keep its labels out of an OSS
-    # bundle until an operator has separately confirmed redistribution rights.
     rights_confirmed: bool = False
-    # Donor entries are deliberately data/config, not a hard-coded import list.
-    # ``graft_donor`` refuses entries without documented reuse verification.
     taxonomy_donors: list[dict] = field(default_factory=list)
-    # --- Tunable pipeline thresholds (design D-2/D-8/D-12 — "config-driven, tuned later by
-    # the feedback loop"). All heuristics from the parameter research; override per deployment.
-    tau_class: float = 0.75  # D-12 Tier-1 confidence gate → below this, escalate to Tier-2 LLM
-    tau_high: float = 0.92  # D-8 residue cosine auto-merge threshold
-    tau_low: float = 0.80  # D-8 residue review-band floor (tau_low..tau_high → review queue)
-    mmr_lambda: float = 0.5  # D-2 MMR relevance-vs-diversity tradeoff
-    exploration_fraction: float = 0.12  # D-2 slots reserved for lower-relevance/novel entities
-    # D-2 per-category time-decay half-lives (days); unlisted categories use the fallback.
+    tau_class: float = 0.75
+    tau_high: float = 0.92
+    tau_low: float = 0.80
+    mmr_lambda: float = 0.5
+    exploration_fraction: float = 0.12
     half_life_days: dict[str, float] = field(default_factory=dict)
     default_half_life_days: float = 14.0
     residue_window_days: int = 30
-    # D-23 scheduled maintenance audit guardrails.  They are config, not hidden
-    # constants, because operators need to tune conservatism to corpus size.
     taxonomy_audit_crowded_item_threshold: int = 100
     taxonomy_audit_sparse_item_threshold: int = 0
     taxonomy_audit_duplicate_similarity_threshold: float = 0.92
-    # Category routing is configuration, never model/source data.
     category_to_target_template: dict[str, TargetTemplate] = field(default_factory=dict)
+    backlog_task_store_paths: dict[str, Path] = field(default_factory=dict)
+    backlog_auto_held_creation: bool = False
+    backlog_route_path: Path | None = None
+    backlog_route_revision: str | None = None
+    backlog_excluded_categories: frozenset[str] = frozenset()
     backlog_mining_enabled: bool = False
     cc_task_creation: CcTaskCreationConfig = field(default_factory=CcTaskCreationConfig)
     auto_create_mapping: bool = False
     auto_create_mapping_confidence_threshold: float = 1.0
     auto_mappable_categories: tuple[str, ...] = ()
     default_target_template: TargetTemplate | None = None
-    # The actionability judge uses the existing command/fallback seam, independently
-    # configurable from classification/digest when an operator needs that separation.
     actionability_command_factory: Callable[[], LlmCommand | None] | None = None
     actionability_max_calls: int = 200
     backlog_max_age_days: int = 30
-    backlog_max_rank_position: int = 20
+    backlog_max_rank_position: int = 60
+    backlog_auto_accept_score: int = 70
+    backlog_auto_defer_score: int = 40
+    backlog_require_human_approval: bool = True
     config_path: Path | None = None
     skipped_for_host: list[dict] = field(default_factory=list)
+    web: WebConfig = field(default_factory=WebConfig)
 
 
 def _target_template(value: object, *, field_name: str) -> TargetTemplate:
@@ -204,6 +207,73 @@ def _target_templates(data: dict) -> dict[str, TargetTemplate]:
     return templates
 
 
+def _route_policy(
+    path: Path, paths: dict[str, Path]
+) -> tuple[dict[str, TargetTemplate], frozenset[str], str]:
+    raw = path.read_bytes()
+    policy = tomllib.loads(raw.decode())
+    if (
+        set(policy) != {"domain", "exclude", "stores", "routes"}
+        or not isinstance(policy["domain"], str)
+        or not policy["domain"].strip()
+    ):
+        raise ValueError("invalid route policy")
+    stores, routes, excluded = policy["stores"], policy["routes"], policy["exclude"]
+    if (
+        not isinstance(stores, dict)
+        or not isinstance(routes, dict)
+        or not isinstance(excluded, list)
+    ):
+        raise ValueError("invalid route tables")
+    keys = [*routes, *excluded]
+    if any(not isinstance(k, str) or not k.strip() or k.strip() != k for k in keys):
+        raise ValueError("invalid route category")
+    if len({unicodedata.normalize("NFKC", k).casefold() for k in keys}) != len(keys):
+        raise ValueError("route category collision")
+    if (
+        set(paths) != set(stores)
+        or len(set(paths.values())) != len(paths)
+        or len(set(stores.values())) != len(stores)
+    ):
+        raise ValueError("store identity collision or missing store")
+    for name, database in stores.items():
+        metadata = json.loads((paths[name] / ".beads" / "metadata.json").read_text())
+        if (
+            not isinstance(database, str)
+            or not database.strip()
+            or metadata.get("dolt_database") != database
+        ):
+            raise ValueError("store identity mismatch")
+    targets = {}
+    for category, binding in routes.items():
+        if (
+            not isinstance(binding, list)
+            or len(binding) != 2
+            or not all(isinstance(v, str) for v in binding)
+            or binding[0] not in stores
+        ):
+            raise ValueError("invalid route binding")
+        targets[category] = _target_template(
+            dict(beads_repo_identity=binding[0], task_store="beads", template_revision=binding[1]),
+            field_name=category,
+        )
+    return targets, frozenset(excluded), hashlib.sha256(raw).hexdigest()
+
+
+def verify_backlog_routes(config: PipelineConfig) -> None:
+    if config.backlog_route_path is None:
+        return
+    targets, excluded, revision = _route_policy(
+        config.backlog_route_path, config.backlog_task_store_paths
+    )
+    if (targets, excluded, revision) != (
+        config.category_to_target_template,
+        config.backlog_excluded_categories,
+        config.backlog_route_revision,
+    ) or config.auto_create_mapping:
+        raise ValueError("backlog route policy changed during mining")
+
+
 def mapping_confidence(config: PipelineConfig, category: str | None) -> float:
     """The deliberately closed missing-mapping confidence function (T-2.3)."""
     if category is None or category in config.category_to_target_template:
@@ -223,8 +293,6 @@ def create_category_mapping_result(config: PipelineConfig, category: str) -> Map
         raise ValueError("cannot create a category mapping without default_target_template")
     target = config.default_target_template
     if config.config_path is not None:
-        # A same-directory advisory lock serializes writers.  Re-reading only after
-        # acquiring it makes the conflict check cover the bytes that are replaced.
         import fcntl
 
         lock_path = config.config_path.with_suffix(f"{config.config_path.suffix}.lock")
@@ -284,12 +352,23 @@ def _build_adapter(spec: dict) -> SourceAdapter | ChangeSourceAdapter:
     if kind == "bookmarks":
         return BookmarksAdapter(
             spec["db_path"],
+            name=spec.get("name", BOOKMARKS_SOURCE),
             staleness_threshold=timedelta(hours=spec.get("staleness_hours", 48)),
         )
+    if kind == "likes":
+        return _build_likes_adapter(spec)
     if kind == "reddit_saved":
         _validate_reddit_saved_spec(spec)
         return RedditSavedAdapter(
             spec["db_path"],
+            staleness_threshold=timedelta(hours=spec.get("staleness_hours", 48)),
+        )
+    if kind == "reddit_upvoted":
+        _validate_reddit_saved_spec(spec, "reddit_upvoted")
+        return RedditSavedAdapter(
+            spec["db_path"],
+            table="reddit_upvoted_items",
+            source="reddit_upvoted",
             staleness_threshold=timedelta(hours=spec.get("staleness_hours", 48)),
         )
     if kind == "reddit_subreddits":
@@ -349,8 +428,6 @@ def _build_adapter(spec: dict) -> SourceAdapter | ChangeSourceAdapter:
         )
     if kind == "rss_atom":
         _validate_rss_atom_spec(spec)
-        # This import is deliberately branch-local: a base installation can still
-        # import and run Rumen until an operator opts into an RSS/Atom source.
         from rumen.adapters.rss_atom import RssAtomAdapter
 
         return RssAtomAdapter(
@@ -399,6 +476,19 @@ _REDDIT_SUBREDDITS_KEYS = frozenset(
     }
 )
 _PAPERPILE_KEYS = frozenset({"type", "host", "profile", "db_path", "staleness_hours"})
+_LIKES_KEYS = frozenset(
+    {
+        "type",
+        "host",
+        "profile_handle",
+        "cdp_port",
+        "cdp_client_path",
+        "max_pages",
+        "max_items",
+        "min_delay_seconds",
+        "max_delay_seconds",
+    }
+)
 _SPOTIFY_PODCASTS_KEYS = frozenset({"type", "host", "profile", "db_path", "staleness_hours"})
 _CHROME_READING_LIST_KEYS = frozenset(
     {"type", "host", "enabled", "profile", "inbox_path", "minimum_chrome_version"}
@@ -499,11 +589,17 @@ def _validate_hn_queries(spec: dict) -> list[str]:
 
 
 def _validate_int(
-    spec: dict, kind: str, key: str, *, default: int, minimum: int, maximum: int
+    spec: dict, kind: str, key: str, *, default: int, minimum: int, maximum: int | None = None
 ) -> int:
     value = spec.get(key, default)
-    if isinstance(value, bool) or not isinstance(value, int) or not minimum <= value <= maximum:
-        raise ValueError(f"{kind} {key} must be an integer in [{minimum}, {maximum}]")
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or value < minimum
+        or (maximum is not None and value > maximum)
+    ):
+        bounds = f"in [{minimum}, {maximum}]" if maximum is not None else f">= {minimum}"
+        raise ValueError(f"{kind} {key} must be an integer {bounds}")
     return value
 
 
@@ -511,6 +607,31 @@ def _validate_hf_daily_papers_spec(spec: dict) -> None:
     unknown = set(spec) - _HF_DAILY_PAPERS_KEYS
     if unknown:
         raise ValueError(f"unknown hf_daily_papers source keys: {', '.join(sorted(unknown))}")
+
+
+def _build_likes_adapter(spec: dict) -> LikesAdapter:
+    _validate_source_keys(spec, "likes", _LIKES_KEYS)
+    profile = spec.get("profile_handle")
+    if not isinstance(profile, str) or not X_HANDLE.fullmatch(profile):
+        raise ValueError("likes profile_handle must be an X handle")
+    client = spec.get("cdp_client_path", DEFAULT_CDP_CLIENT)
+    if not isinstance(client, str) or not client.strip():
+        raise ValueError("likes cdp_client_path must be a non-empty path")
+    port = _validate_int(spec, "likes", "cdp_port", default=0, minimum=1, maximum=65535)
+    min_delay = _validate_int(spec, "likes", "min_delay_seconds", default=2, minimum=1)
+    max_delay = _validate_int(spec, "likes", "max_delay_seconds", default=5, minimum=min_delay + 1)
+    return LikesAdapter(
+        partial(
+            open_likes_pages,
+            profile,
+            port=port,
+            client_path=client,
+            min_delay=min_delay,
+            max_delay=max_delay,
+        ),
+        max_pages=_validate_int(spec, "likes", "max_pages", default=3, minimum=1),
+        max_items=_validate_int(spec, "likes", "max_items", default=60, minimum=1),
+    )
 
 
 def _validate_github_stars_spec(spec: dict) -> None:
@@ -547,11 +668,11 @@ def _validate_github_repository_spec(spec: dict) -> None:
     _validate_token_env(spec, "github_repository")
 
 
-def _validate_reddit_saved_spec(spec: dict) -> None:
-    _validate_source_keys(spec, "reddit_saved", _REDDIT_SAVED_KEYS)
+def _validate_reddit_saved_spec(spec: dict, kind: str = "reddit_saved") -> None:
+    _validate_source_keys(spec, kind, _REDDIT_SAVED_KEYS)
     path = spec.get("db_path")
     if not isinstance(path, str) or not path:
-        raise ValueError("reddit_saved db_path must be a non-empty string")
+        raise ValueError(f"{kind} db_path must be a non-empty string")
 
 
 def _validate_reddit_subreddits_spec(spec: dict) -> RedditSubredditSettings:
@@ -811,6 +932,33 @@ def _uses_local_runtime(argv: object) -> bool:
     )
 
 
+_OLLAMA_BOOL_FLAGS = frozenset({"--hidethinking", "--nowordwrap"})
+_OLLAMA_THINK_VALUES = frozenset({"false", "true", "low", "medium", "high"})
+_OLLAMA_FORMAT_VALUES = frozenset({"json"})
+_OLLAMA_KEEPALIVE_RE = re.compile(r"^\d+[smh]$")
+
+
+def _valid_ollama_tail_flags(flags: list[str]) -> bool:
+    """Allow only bounded, non-network output-control flags after ``ollama run <model>``."""
+    for token in flags:
+        if token in _OLLAMA_BOOL_FLAGS:
+            continue
+        if token.startswith("--think="):
+            if token.split("=", 1)[1] not in _OLLAMA_THINK_VALUES:
+                return False
+            continue
+        if token.startswith("--format="):
+            if token.split("=", 1)[1] not in _OLLAMA_FORMAT_VALUES:
+                return False
+            continue
+        if token.startswith("--keepalive="):
+            if not _OLLAMA_KEEPALIVE_RE.fullmatch(token.split("=", 1)[1]):
+                return False
+            continue
+        return False
+    return True
+
+
 def _validate_local_llm_by_host(data: object) -> dict[str, dict]:
     """Validate the only supported host-local transport before resolving any command."""
     if data is None:
@@ -828,12 +976,16 @@ def _validate_local_llm_by_host(data: object) -> dict[str, dict]:
             )
         if (
             tuple(command[:4]) != _OLLAMA_PREFIX
-            or len(command) != 5
+            or len(command) < 5
             or not all(isinstance(part, str) and part for part in command)
+            or command[4].startswith("-")
+            or not _valid_ollama_tail_flags(command[5:])
         ):
             raise ValueError(
-                f"local_llm_by_host[{host!r}].command must be exactly "
-                "['env', 'OLLAMA_HOST=127.0.0.1:11434', 'ollama', 'run', '<model>']"
+                f"local_llm_by_host[{host!r}].command must start with "
+                "['env', 'OLLAMA_HOST=127.0.0.1:11434', 'ollama', 'run', '<model>'] "
+                "and use only allowed output-control flags "
+                "(--nowordwrap, --hidethinking, --think=..., --format=json, --keepalive=...)"
             )
         if not isinstance(spec.get("model_id"), str) or not spec["model_id"]:
             raise ValueError(f"local_llm_by_host[{host!r}] requires a non-empty model_id")
@@ -862,8 +1014,6 @@ def _build_llm_command(
     ladder = list(data.get("llm_commands") or [])
     local = local_llm_by_host.get(ai_host) if ai_host is not None else None
     if local is not None:
-        # A legacy singular llm_command has no ladder to prepend onto — fold it in as the
-        # one shared fallback tier so it is not silently dropped when a local tier exists.
         if not ladder and data.get("llm_command"):
             ladder = [data["llm_command"]]
         ladder.insert(0, local["command"])
@@ -900,6 +1050,37 @@ def _storage_config(data: dict) -> StorageConfig:
     return StorageConfig(backend=backend)
 
 
+def _web_config(data: dict) -> WebConfig:
+    raw = data.get("web", {})
+    if not isinstance(raw, dict):
+        raise TypeError("web must be an object")
+    token = raw.get("auth_token")
+    if token is not None and (
+        not isinstance(token, str) or not re.fullmatch(r"[A-Za-z0-9._~+/-]+=*", token)
+    ):
+        raise ValueError("web.auth_token must be a non-empty bearer token")
+    return WebConfig(auth_token=token)
+
+
+def _digest_email_config(data: dict) -> DigestEmailConfig:
+    email = data.get("digest_email")
+    if email is None:
+        return DigestEmailConfig()
+    if not isinstance(email, dict):
+        raise ValueError("digest_email must be an object")
+    fields = {}
+    for name in ("recipient", "sender", "transport"):
+        value = email.get(name)
+        if value is not None and not isinstance(value, str):
+            raise ValueError(f"digest_email.{name} must be a string")
+        fields[name] = value.strip() if value else ""
+    return DigestEmailConfig(**fields)
+
+
+class BacklogAutoReviewConfigError(ValueError):
+    pass
+
+
 def load_config(path: str | Path) -> PipelineConfig:
     """Load a pipeline config from a JSON file. Every tunable has a default and any knob can be
     overridden, with one required exception: ``classifier_escalation_alarm_threshold`` (D-15) must
@@ -909,6 +1090,7 @@ def load_config(path: str | Path) -> PipelineConfig:
     data = json.loads(config_path.read_text())
     database = _database_config(data)
     storage = _storage_config(data)
+    web = _web_config(data)
     alarm_threshold = data.get("classifier_escalation_alarm_threshold")
     if (
         isinstance(alarm_threshold, bool)
@@ -916,10 +1098,43 @@ def load_config(path: str | Path) -> PipelineConfig:
         or not 0 <= alarm_threshold <= 1
     ):
         raise ValueError("classifier_escalation_alarm_threshold must be a number in [0, 1]")
+    title_threshold = data.get("title_pregeneration_relevance_threshold", 0.25)
+    if (
+        isinstance(title_threshold, bool)
+        or not isinstance(title_threshold, (int, float))
+        or not -1 <= title_threshold <= 1
+    ):
+        raise ValueError("title_pregeneration_relevance_threshold must be a number in [-1, 1]")
     llm_timeout = data.get("llm_timeout", 120.0)
     ai_host = os.environ.get("AI_HOST") or None
     local_llm_by_host = _validate_local_llm_by_host(data.get("local_llm_by_host"))
     target_templates = _target_templates(data)
+    try:
+        accept_score = _validate_int(
+            data, "backlog_mining", "backlog_auto_accept_score", default=70, minimum=0, maximum=100
+        )
+        defer_score = _validate_int(
+            data, "backlog_mining", "backlog_auto_defer_score", default=40, minimum=0, maximum=100
+        )
+        raw_require_human = data.get("backlog_require_human_approval", True)
+        if not isinstance(raw_require_human, bool):
+            raise ValueError("backlog_require_human_approval must be a boolean")
+    except ValueError as exc:
+        raise BacklogAutoReviewConfigError(str(exc)) from exc
+    if accept_score <= defer_score:
+        raise BacklogAutoReviewConfigError(
+            "backlog_auto_accept_score must be greater than backlog_auto_defer_score"
+        )
+    raw_store_paths = data.get("backlog_task_store_paths", {})
+    if not isinstance(raw_store_paths, dict) or not all(
+        isinstance(key, str) and key and isinstance(value, str) and value
+        for key, value in raw_store_paths.items()
+    ):
+        raise ValueError("backlog_task_store_paths must map repository identities to paths")
+    store_paths = {
+        key: (config_path.resolve().parent / value).resolve()
+        for key, value in raw_store_paths.items()
+    }
     auto_categories = data.get("auto_mappable_categories", [])
     if not isinstance(auto_categories, list) or not all(
         isinstance(category, str) and category for category in auto_categories
@@ -932,9 +1147,20 @@ def load_config(path: str | Path) -> PipelineConfig:
     auto_create = data.get("auto_create_mapping", False)
     if not isinstance(auto_create, bool):
         raise TypeError("auto_create_mapping must be a boolean")
+    route_revision = None
+    excluded_categories: frozenset[str] = frozenset()
+    if registry := os.environ.get("RUMEN_BACKLOG_ROUTES"):
+        if auto_create:
+            raise ValueError("route registry forbids runtime mapping creation")
+        target_templates, excluded_categories, route_revision = _route_policy(
+            Path(registry), store_paths
+        )
     mining_enabled = data.get("backlog_mining_enabled", False)
     if not isinstance(mining_enabled, bool):
         raise TypeError("backlog_mining_enabled must be a boolean")
+    auto_held_creation = data.get("backlog_auto_held_creation", False)
+    if not isinstance(auto_held_creation, bool):
+        raise TypeError("backlog_auto_held_creation must be a boolean")
     cc_task_creation_data = data.get("cc_task_creation", {})
     if not isinstance(cc_task_creation_data, dict):
         raise TypeError("cc_task_creation must be an object")
@@ -1001,6 +1227,7 @@ def load_config(path: str | Path) -> PipelineConfig:
     return PipelineConfig(
         database=database,
         storage=storage,
+        web=web,
         skipped_for_host=skipped_for_host,
         adapters=[
             *[
@@ -1041,12 +1268,21 @@ def load_config(path: str | Path) -> PipelineConfig:
         out_of_scope=frozenset(data.get("out_of_scope", [])),
         digest_top_n=data.get("digest_top_n", 20),
         digest_section_map=data.get("digest_section_map", {}),
+        digest_email=_digest_email_config(data),
+        title_pregeneration_relevance_threshold=float(title_threshold),
+        title_pregeneration_max_entities=_validate_int(
+            data, "titles-generate", "title_pregeneration_max_entities", default=60, minimum=0
+        ),
+        title_pregeneration_max_llm_calls=_validate_int(
+            data, "titles-generate", "title_pregeneration_max_llm_calls", default=20, minimum=0
+        ),
         max_llm_calls=data.get("max_llm_calls", 200),
         commit_batch_size=data.get("commit_batch_size", 500),
         classify_write_max_attempts=data.get("classify_write_max_attempts", 3),
         classify_write_retry_backoff_seconds=data.get("classify_write_retry_backoff_seconds", 1.0),
         llm_timeout=llm_timeout,
         classifier_path=data.get("classifier_path"),
+        tier1_embedder=data.get("tier1_embedder", "default"),
         classifier_escalation_alarm_threshold=float(alarm_threshold),
         rights_confirmed=data.get("rights_confirmed", False),
         taxonomy_donors=data.get("taxonomy_donors", []),
@@ -1066,6 +1302,11 @@ def load_config(path: str | Path) -> PipelineConfig:
             "taxonomy_audit_duplicate_similarity_threshold", 0.92
         ),
         category_to_target_template=target_templates,
+        backlog_task_store_paths=store_paths,
+        backlog_auto_held_creation=auto_held_creation,
+        backlog_route_path=Path(registry).resolve() if registry else None,
+        backlog_route_revision=route_revision,
+        backlog_excluded_categories=excluded_categories,
         backlog_mining_enabled=mining_enabled,
         cc_task_creation=CcTaskCreationConfig(enabled=cc_task_creation_enabled),
         auto_create_mapping=auto_create,
@@ -1079,9 +1320,12 @@ def load_config(path: str | Path) -> PipelineConfig:
             data,
             "backlog_mining",
             "backlog_max_rank_position",
-            default=20,
+            default=60,
             minimum=0,
             maximum=100000,
         ),
+        backlog_auto_accept_score=accept_score,
+        backlog_auto_defer_score=defer_score,
+        backlog_require_human_approval=raw_require_human,
         config_path=config_path,
     )

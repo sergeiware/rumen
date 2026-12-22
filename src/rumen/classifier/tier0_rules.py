@@ -13,8 +13,6 @@ class Tier0Input:
     content: str | None = None
 
 
-# Values are symbolic taxonomy labels.  The cascade resolves them against active concepts; a
-# missing or malformed taxonomy path deliberately leaves only that facet unresolved.
 _SOURCE_SIGNALS: dict[str, dict[str, tuple[str, ...]]] = {
     "github_releases": {
         "topic": ("tool",),

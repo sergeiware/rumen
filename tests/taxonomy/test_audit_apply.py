@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import pytest
 from sqlalchemy import select
 
-from rumen.models import ItemConcept, SkosConcept
+from rumen.models import ItemConcept, SkosConcept, TaxonomyRevision
+from rumen.storage import SqlAlchemyCurationStore
 from rumen.taxonomy.audit.apply import apply_proposal
 from rumen.taxonomy.audit.propose import AuditProposal
 
@@ -69,3 +71,26 @@ def test_apply_when_prune_targets_linked_concept_then_deprecates_without_deletin
     assert (
         session.scalar(select(ItemConcept).where(ItemConcept.concept_id == concept.id)) is not None
     )
+
+
+def test_given_invalid_relabel_target_when_store_applies_then_label_and_revision_are_unchanged(
+    session,
+) -> None:
+    concept = _linked_concept(session, 220, "Original label")
+    concept_id = concept.id
+
+    with pytest.raises(ValueError, match="relabel alias target must be an affected concept"):
+        SqlAlchemyCurationStore(session).apply_taxonomy_proposal(
+            AuditProposal(
+                "relabel",
+                (concept_id,),
+                "Invalid alias target.",
+                target_concept_id=221,
+                pref_label="Rejected label",
+            ),
+            audit_run_id="rejected-relabel",
+        )
+
+    session.commit()
+    assert session.get(SkosConcept, concept_id).pref_label == "Original label"
+    assert session.scalars(select(TaxonomyRevision)).all() == []

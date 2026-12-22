@@ -6,18 +6,23 @@ from __future__ import annotations
 
 import json
 import urllib.parse
-from datetime import UTC, datetime
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
 from rumen.adapters.base import FetchResult, RawItem, StatefulFetchError
 from rumen.adapters.chrome_bookmarks import ChromeBookmarksAdapter
 from rumen.adapters.github_releases import GitHubReleasesAdapter
 from rumen.adapters.github_repository import GitHubRepositoryAdapter
 from rumen.adapters.github_stars import GitHubStarredAdapter
-from rumen.ingest import last_completed_context, last_high_water_mark, run_ingestion
+from rumen.ingest import ingest_source, last_completed_context, last_high_water_mark, run_ingestion
 from rumen.models import FeedItem, FeedRun
+from rumen.storage import SqlAlchemyCurationStore
 
 _ATOM = (Path(__file__).parents[1] / "fixtures" / "github_releases.atom").read_text()
 
@@ -77,16 +82,9 @@ def _atom_one(tag: str, updated: str) -> str:
 
 
 def test_same_type_different_repos_have_independent_cursors_and_dedup(session) -> None:
-    # Two GitHub-releases sources must NOT share a high-water-mark cursor or a dedup
-    # namespace: each tracked repo has its own release timeline, and identical tags across
-    # repos (e.g. both ship "v1.0.0") are distinct items. Regression for the source-identity
-    # collision (source_name was the type, not the repo) that silently dropped later repos'
-    # releases and mis-reported ingest counts.
     repo_a = GitHubReleasesAdapter(
         "owner/a", fetcher=lambda _u: _atom_one("v1.0.0", "2026-07-10T00:00:00+00:00")
     )
-    # repo_b ships the SAME tag, OLDER than repo_a's release (so a shared cursor would filter
-    # it out, and a shared dedup namespace would treat it as a duplicate).
     repo_b = GitHubReleasesAdapter(
         "owner/b", fetcher=lambda _u: _atom_one("v1.0.0", "2026-07-01T00:00:00+00:00")
     )
@@ -106,7 +104,6 @@ def test_run_ingestion_writes_completed_run_with_max_high_water_mark(session) ->
     assert run.status == "completed"
     assert run.items_fetched == 2
     assert run.items_passed_filter == 2
-    # high-water mark = max published_at consumed (the v0.30.0 timestamp).
     assert datetime.fromisoformat(run.high_water_mark) == datetime(2026, 7, 10, 12, 0, tzinfo=UTC)
     assert session.query(FeedItem).count() == 2
 
@@ -115,13 +112,12 @@ def test_rerun_with_stored_high_water_mark_is_idempotent(session) -> None:
     run_ingestion(session, _gh_adapter())
     second = run_ingestion(session, _gh_adapter())
     assert second.status == "completed"
-    assert second.items_fetched == 0  # adapter filtered on the stored cursor
+    assert second.items_fetched == 0
     assert second.items_passed_filter == 0
-    assert session.query(FeedItem).count() == 2  # no duplicates
+    assert session.query(FeedItem).count() == 2
 
 
 def test_duplicate_source_id_is_not_reinserted(session) -> None:
-    # A static adapter that always returns the same item, run twice, inserts once.
     item = RawItem(
         source="static",
         source_id="x1",
@@ -190,7 +186,6 @@ def test_stateful_adapter_when_invalid_or_failed_then_does_not_finalize_state(se
 
 
 def test_failure_path_records_failed_run_and_does_not_advance_high_water_mark(session) -> None:
-    # Seed one completed run so we can prove the cursor is not advanced by a failure.
     first = run_ingestion(session, _gh_adapter())
     good_hwm = first.high_water_mark
 
@@ -199,14 +194,12 @@ def test_failure_path_records_failed_run_and_does_not_advance_high_water_mark(se
     assert "upstream 500" in failed.error_message
     assert failed.high_water_mark is None
 
-    # The next since resolves from the last COMPLETED run, ignoring the failure.
     assert last_high_water_mark(
         session, "github_releases:anthropics/anthropic-sdk-python"
     ) == datetime.fromisoformat(good_hwm)
 
 
 def test_failure_does_not_raise_so_other_sources_continue(session) -> None:
-    # run_ingestion captures the adapter error rather than propagating it.
     run = run_ingestion(session, _RaisingAdapter())
     assert isinstance(run, FeedRun)
     assert run.status == "failed"
@@ -318,3 +311,38 @@ def test_new_connectors_when_one_fails_then_other_sources_continue_and_cursor_is
         completed.high_water_mark
     )
     assert chrome.status == repository.status == "completed"
+
+
+def test_stateful_append_when_a_later_batch_fails_then_retry_uses_last_completed_context(
+    sqlite_engine,
+) -> None:
+    from rumen.db.migrate import upgrade_to_head
+
+    upgrade_to_head(sqlite_engine)
+    store = SqlAlchemyCurationStore(sqlite_engine)
+    first = RawItem("static", "first", "https://example.com/first", "First", datetime.now(UTC))
+    second = replace(first, source_id="second", published_at=first.published_at + timedelta(days=1))
+    invalid = replace(second, source_id="invalid", title=None)
+
+    with store.ingestion() as ingest_store:
+        ingest_source(ingest_store, _StatefulAdapter([first], {"page": 1}, {}))
+        with pytest.raises(IntegrityError):
+            ingest_source(
+                ingest_store,
+                _StatefulAdapter([second, invalid], {"page": 2}, {}),
+                commit_batch_size=1,
+            )
+
+    retry = _StatefulAdapter([second], {"page": 2}, {})
+    with store.ingestion() as ingest_store:
+        assert ingest_store.last_completed_context("static") == (first.published_at, {"page": 1})
+        run = ingest_source(ingest_store, retry)
+
+    assert retry.received_state == {"page": 1}
+    assert (run.items_fetched, run.items_passed_filter, run.high_water_mark) == (
+        1,
+        0,
+        second.published_at.isoformat(),
+    )
+    with Session(sqlite_engine) as reader:
+        assert set(reader.scalars(select(FeedItem.source_id))) == {"first", "second"}

@@ -52,7 +52,6 @@ def absorption(session):
         topic_entity_id=drop.id,
         embedding=drop.embedding,
     )
-    # A pending pointer exercises the public grouping entry point, including its commits.
     pending = FeedItem(
         source="article",
         source_id="pending",
@@ -222,7 +221,6 @@ def test_given_colliding_references_when_group_pending_runs_then_best_values_sur
                 ),
             ]
         )
-    # A review of the absorbed pair itself must also survive as audit history.
     self_review = MergeCandidate(
         entity_a_id=keep.id, entity_b_id=drop.id, status="accepted", resolved_by="human:reviewer"
     )

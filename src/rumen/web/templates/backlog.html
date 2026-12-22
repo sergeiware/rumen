@@ -1,0 +1,29 @@
+{% extends "base.html" %}
+{% block title %}Backlog{% endblock %}
+{% block content %}
+<h1>Backlog</h1>
+<form class="filters" method="get" action="{{ url_for('backlog_page').path }}">
+  <label>State <input name="state" value="{{ state }}"></label>
+  <button type="submit">Filter</button>
+</form>
+{% if candidates %}
+<div class="table-scroll">
+  <table>
+    <thead>
+      <tr><th scope="col">ID</th><th scope="col">Fingerprint</th><th scope="col">State</th></tr>
+    </thead>
+    <tbody>
+      {% for candidate in candidates %}
+      <tr>
+        <td><a href="{{ url_for('backlog_detail', identifier=candidate.id).path }}">{{ candidate.id }}</a></td>
+        <td>{{ candidate.fingerprint }}</td>
+        <td>{{ candidate.state }}</td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+</div>
+{% else %}
+<p>No matching candidates.</p>
+{% endif %}
+{% endblock %}

@@ -8,60 +8,62 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Callable
+import traceback
+from collections.abc import Callable, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Generic, TypeVar, cast
 
-from sqlalchemy import func, select
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
-from rumen.adapters.base import SourceAdapter
+from rumen.adapters.base import ChangeSourceAdapter, SourceAdapter
 from rumen.adapters.youtube import YouTubePlaylistAdapter
 from rumen.backlog_mining.judge import ActionabilityJudge
 from rumen.backlog_mining.notifications import NotificationChannel
 from rumen.backlog_mining.task_store import TaskStoreReader
-from rumen.classifier.cascade import classify_pending
-from rumen.classifier.metrics import fail_pass, finalize_pass, start_or_resume_pass
+from rumen.classifier.cascade import classify_pending_items
+from rumen.classifier.metrics import classification_report_metadata
 from rumen.classifier.tier1_embedding import DEFAULT_TAU_CLASS
 from rumen.config import PipelineConfig
 from rumen.digest import (
-    polish_extractive_digest,
-    synthesize_digest,
-    synthesize_digest_extractive,
+    polish_digest_with_store,
+    resolve_display_title,
+    synthesize_extractive_with_store,
+    synthesize_with_store,
 )
 from rumen.grouping import group_pending
 from rumen.grouping.embedding_residue import DEFAULT_TAU_HIGH, DEFAULT_TAU_LOW
-from rumen.ingest import run_ingestion
-from rumen.keyword_filter import apply_keyword_filter
+from rumen.ingest import FAILURE_CLASS_TRANSIENT, ingest_changes, ingest_source
+from rumen.keyword_filter import filter_keywords
 from rumen.llm import BudgetedLlmCommand, LlmCommand
 from rumen.models import (
-    BacklogMiningRun,
     Digest,
-    DroppedItem,
     FeedRun,
-    TopicEntity,
-    topic_entity_not_fully_source_deleted,
 )
-from rumen.ranking.interest_profile import InterestProfile, load_or_seed_profile
+from rumen.ranking.interest_profile import InterestProfile
 from rumen.ranking.rank import (
     DEFAULT_EXPLORATION,
     DEFAULT_LAMBDA,
-    rank_topic_entities,
+    rank_stored_topics,
 )
 from rumen.ranking.rank import (
     MEDIUM_HALF_LIFE as DEFAULT_HALF_LIFE,
 )
-from rumen.source_maintenance import SourceMaintainer
+from rumen.source_maintenance import MaintenanceOperations, SourceMaintainer, StoreSourceMaintainer
+from rumen.storage import SqlAlchemyCurationStore
 
 if TYPE_CHECKING:
-    # The taxonomy audit needs the optional ``taxonomy`` extra (rdflib), so it is imported only
-    # where it runs; ``rumen run`` on a base install must not import it.
+    from rumen.backlog_mining.service import MiningResult
+    from rumen.storage import CurationStore, IngestRun, StoredDigest
     from rumen.taxonomy.audit import TaxonomyAuditResult
     from rumen.taxonomy.hmc.fit import FacetFitReport
 
 logger = logging.getLogger(__name__)
+
+EX_TEMPFAIL = 75
+RunRow = TypeVar("RunRow")
 
 
 @contextmanager
@@ -82,8 +84,8 @@ def _utcnow() -> datetime:
 
 
 @dataclass(slots=True)
-class PipelineResult:
-    ingest_runs: list[FeedRun] = field(default_factory=list)
+class PipelineResult(Generic[RunRow]):
+    ingest_runs: list[RunRow] = field(default_factory=list)
     classified: dict = field(default_factory=dict)
     filtered: dict = field(default_factory=dict)
     grouped: dict = field(default_factory=dict)
@@ -95,28 +97,44 @@ class PipelineResult:
     classifier_alarms: list[dict] = field(default_factory=list)
     youtube: dict[str, dict] = field(default_factory=dict)
     ok: bool = True
+    transient_failures: int = 0
+    permanent_failures: int = 0
+    failed_sources: list[str] = field(default_factory=list)
+
+    def fail(self, *, transient: bool = False) -> None:
+        """Record one failure: ``transient`` ones are worth a scheduler redelivery."""
+        self.ok = False
+        if transient:
+            self.transient_failures += 1
+        else:
+            self.permanent_failures += 1
 
     @property
     def exit_code(self) -> int:
-        return 0 if self.ok else 1
+        """0 on success, 75 when every failure is transient, else 1 (never redelivered)."""
+        if self.ok:
+            return 0
+        if self.transient_failures and not self.permanent_failures:
+            return EX_TEMPFAIL
+        return 1
 
 
 @dataclass(slots=True)
 class BacklogMiningJobResult:
-    result: object | None = None
+    result: MiningResult | None = None
     error: BaseException | None = None
     alert_status: str | None = None
 
 
 @dataclass(slots=True)
 class BacklogRefreshResult:
-    pipeline: PipelineResult
-    digest: Digest | None
+    pipeline: PipelineResult[FeedRun] | PipelineResult[IngestRun]
+    digest: Digest | StoredDigest | None
     mining: BacklogMiningJobResult
 
 
 def _record_mining_alert(
-    session: Session,
+    session: Session | CurationStore,
     error: BaseException,
     *,
     run_id: int | None,
@@ -138,26 +156,23 @@ def _record_mining_alert(
                 else "delivery_failed"
             )
             alert_error = None
-        except BaseException as exc:  # notification failure must not break curation
+        except Exception as exc:
             status = "alert_error"
             alert_error = exc
-    run = session.get(BacklogMiningRun, run_id) if run_id is not None else None
-    if run is not None:
-        payload = dict(run.error_payload or {})
-        payload.update(
-            {
-                "alert_status": status,
-                "channel_setup_error": repr(channel_setup_error) if channel_setup_error else None,
-                "alert_error": repr(alert_error) if alert_error else None,
-            }
-        )
-        run.error_payload = payload
-        session.commit()
+    store = SqlAlchemyCurationStore(session) if isinstance(session, Session) else session
+    store.record_mining_alert(
+        run_id,
+        {
+            "alert_status": status,
+            "channel_setup_error": repr(channel_setup_error) if channel_setup_error else None,
+            "alert_error": repr(alert_error) if alert_error else None,
+        },
+    )
     return status
 
 
 def run_backlog_mining(
-    session: Session,
+    session: Session | CurationStore,
     *,
     config: PipelineConfig,
     judge: ActionabilityJudge | None = None,
@@ -175,7 +190,7 @@ def run_backlog_mining(
             session, config, judge, task_store_reader=task_store_reader, channel=channel
         ).mine(now=now, digest_period_days=digest_period_days)
         return BacklogMiningJobResult(result=result)
-    except BaseException as exc:
+    except Exception as exc:
         run_id = getattr(exc, "run_id", None)
         return BacklogMiningJobResult(
             error=exc,
@@ -190,7 +205,7 @@ def run_backlog_mining(
 
 
 def run_backlog_refresh(
-    session: Session,
+    session: Session | CurationStore,
     *,
     config: PipelineConfig,
     digest_enabled: bool = False,
@@ -205,20 +220,23 @@ def run_backlog_refresh(
     **pipeline_kwargs,
 ) -> BacklogRefreshResult:
     """The one combined route: pipeline, optional digest, then mining exactly once."""
-    # Job callers supply an already-open session; reject an unavailable backend before any
-    # pipeline/store work. The CLI performs the matching preflight before opening that session.
     from rumen.storage import preflight_storage
 
     preflight_storage(config)
     pipeline_kwargs.setdefault("adapters", config.adapters)
     pipeline_kwargs.setdefault("source_maintainers", config.source_maintainers)
     pipeline_kwargs.setdefault("llm_command", config.llm_command)
-    pipeline = run_pipeline(session, now=now, **pipeline_kwargs)
-    digest = None
+    pipeline: PipelineResult[FeedRun] | PipelineResult[IngestRun]
+    if isinstance(session, Session):
+        pipeline = run_pipeline(session, now=now, **pipeline_kwargs)
+        store = SqlAlchemyCurationStore(session)
+    else:
+        pipeline = run_pipeline_with_store(session, now=now, **pipeline_kwargs)
+        store = session
+    digest: Digest | StoredDigest | None = None
     if digest_enabled:
         end = now or _utcnow()
-        digest = run_digest(
-            session,
+        digest_kwargs = dict(
             llm_command=config.llm_command,
             period_start=end - timedelta(days=digest_period_days),
             period_end=end,
@@ -227,8 +245,12 @@ def run_backlog_refresh(
             local_polish=local_polish,
             local_model_id=local_model_id,
         )
+        if isinstance(session, Session):
+            digest = run_digest(session, **digest_kwargs)
+        else:
+            digest = run_digest_with_store(store, **digest_kwargs)
     mining = run_backlog_mining(
-        session,
+        store,
         config=config,
         judge=judge,
         channel=channel,
@@ -240,11 +262,44 @@ def run_backlog_refresh(
     return BacklogRefreshResult(pipeline=pipeline, digest=digest, mining=mining)
 
 
+@dataclass(frozen=True, slots=True)
+class _LegacySourceMaintainer:
+    maintainer: SourceMaintainer
+    session: Session
+
+    def source_name(self) -> str:
+        return self.maintainer.source_name()
+
+    def maintain_source(self, store: MaintenanceOperations) -> str:
+        return self.maintainer.maintain(self.session).status
+
+
 def run_pipeline(
     session: Session,
     *,
-    adapters: list[SourceAdapter],
-    source_maintainers: list[SourceMaintainer] | None = None,
+    adapters: Sequence[SourceAdapter | ChangeSourceAdapter],
+    source_maintainers: Sequence[SourceMaintainer | StoreSourceMaintainer] | None = None,
+    **pipeline_kwargs,
+) -> PipelineResult[FeedRun]:
+    store = SqlAlchemyCurationStore(session, retain_ingest_runs=True)
+    maintainers = [
+        maintainer
+        if isinstance(maintainer, StoreSourceMaintainer)
+        else _LegacySourceMaintainer(maintainer, session)
+        for maintainer in source_maintainers or []
+    ]
+    result = run_pipeline_with_store(
+        store, adapters=adapters, source_maintainers=maintainers, **pipeline_kwargs
+    )
+    rows = [store.legacy_ingest_run(run.id) for run in result.ingest_runs]
+    return cast("PipelineResult[FeedRun]", replace(result, ingest_runs=rows))
+
+
+def run_pipeline_with_store(
+    storage: CurationStore,
+    *,
+    adapters: Sequence[SourceAdapter | ChangeSourceAdapter],
+    source_maintainers: Sequence[StoreSourceMaintainer] | None = None,
     reports: dict[str, FacetFitReport] | None = None,
     llm_command: LlmCommand | None = None,
     profile: InterestProfile | None = None,
@@ -266,51 +321,58 @@ def run_pipeline(
     classifier_path: str | None = None,
     classifier_escalation_alarm_threshold: float | None = None,
     transcript_provider=None,
-) -> PipelineResult:
+) -> PipelineResult[IngestRun]:
     """Run sync → classify → keyword-filter → group → rank. Idempotent (T-03/T-04 dedup).
 
-    A failed adapter records a ``failed`` feed_run without advancing its high-water mark,
-    and the result reports ``ok=False`` (``exit_code`` 1) so a scheduler surfaces it — but
-    a retry never double-ingests (dedup + last-completed-cursor hold). All tuning thresholds
-    (tau_*, MMR, exploration, half-lives) are caller-supplied (config-driven, no magic numbers).
+    A failed adapter records a ``failed`` feed_run and leaves its last completed cursor in
+    place. Ingest failures only fail the pipeline if every ingest attempt failed. All
+    tuning thresholds (tau_*, MMR, exploration, half-lives) are caller-supplied.
     """
     now = now or _utcnow()
-    result = PipelineResult()
+    result: PipelineResult[IngestRun] = PipelineResult()
     if profile is None:
-        profile = load_or_seed_profile(session)
+        profile = storage.load_or_seed_profile()
 
     maintainers = {maintainer.source_name(): maintainer for maintainer in source_maintainers or []}
-    with _phase("ingest"):
+    with (
+        _phase("ingest"),
+        storage.ingestion() as ingest_store,
+        storage.maintenance() as maintenance_store,
+    ):
         for adapter in adapters:
             maintainer = maintainers.get(adapter.source_name())
             if maintainer is not None:
                 with _phase(f"maintain:{adapter.source_name()}"):
-                    maintenance = maintainer.maintain(session)
-                if maintenance.status != "completed":
-                    result.ok = False
+                    status = maintainer.maintain_source(maintenance_store)
+                if status != "completed":
+                    result.fail()
                     continue
             with _phase(f"ingest:{adapter.source_name()}"):
-                run = run_ingestion(session, adapter, commit_batch_size=commit_batch_size)
+                if isinstance(adapter, ChangeSourceAdapter):
+                    run = ingest_changes(ingest_store, adapter, commit_batch_size=commit_batch_size)
+                else:
+                    run = ingest_source(ingest_store, adapter, commit_batch_size=commit_batch_size)
             result.ingest_runs.append(run)
             if run.status == "failed":
-                result.ok = False
                 continue
             if isinstance(adapter, YouTubePlaylistAdapter):
                 from rumen.youtube_enrichment import (
                     YouTubeTranscriptApiProvider,
-                    reconcile_youtube_discovery,
-                    run_transcript_enrichment,
-                    run_youtube_maintenance,
+                    enrich_youtube_transcripts,
+                    reconcile_youtube_membership,
+                    refresh_youtube_metadata,
                 )
 
-                lifecycle = reconcile_youtube_discovery(session, adapter, now=now)
-                refresh = run_youtube_maintenance(session, adapter, now=now)
+                lifecycle = reconcile_youtube_membership(maintenance_store, adapter, now=now)
+                refresh = refresh_youtube_metadata(maintenance_store, adapter, now=now)
                 lifecycle.metadata_refreshed += refresh.metadata_refreshed
                 lifecycle.metadata_failures += refresh.metadata_failures
                 lifecycle.warnings.extend(refresh.warnings)
                 if adapter.transcript_mode == "unofficial_captions":
                     provider = transcript_provider or YouTubeTranscriptApiProvider()
-                    enrichment = run_transcript_enrichment(session, adapter, provider, now=now)
+                    enrichment = enrich_youtube_transcripts(
+                        maintenance_store, adapter, provider, now=now
+                    )
                     lifecycle.transcript_created += enrichment.transcript_created
                     lifecycle.transcript_not_found += enrichment.transcript_not_found
                     lifecycle.transcript_retries += enrichment.transcript_retries
@@ -328,54 +390,53 @@ def run_pipeline(
                     "warnings": lifecycle.warnings,
                 }
 
-    # Safeguard: Tier-2 work with no Tier-0 route can scale with a legitimate catch-up batch,
-    # but a fallthrough from a deterministic Tier-0 route is capped + repeated failures open
-    # the breaker. This catches the source-type regression that sent too many items to the LLM.
-    budgeted = BudgetedLlmCommand(llm_command, max_calls=max_llm_calls) if llm_command else None
-    snapshot = start_or_resume_pass(
-        session, reports=reports, tau_class=tau_class, classifier_path=classifier_path
-    )
-    result.classification_pass_id = snapshot.classification_pass_id
-    session.commit()
-    try:
-        with _phase("classify"):
-            result.classified = classify_pending(
-                session,
-                reports=reports,
-                llm_command=budgeted,
-                tau_class=tau_class,
-                out_of_scope=out_of_scope,
-                commit_batch_size=commit_batch_size,
-                classify_write_max_attempts=classify_write_max_attempts,
-                classify_write_retry_backoff_seconds=classify_write_retry_backoff_seconds,
-                metric_snapshot=snapshot,
+    failed_runs = [run for run in result.ingest_runs if run.status == "failed"]
+    result.failed_sources = [run.source for run in failed_runs]
+    if failed_runs and len(failed_runs) == len(result.ingest_runs):
+        for run in failed_runs:
+            result.fail(
+                transient=(run.diagnostics or {}).get("failure_class") == FAILURE_CLASS_TRANSIENT
             )
-        finalize_pass(session, snapshot)
-        session.commit()
-    except Exception as exc:  # noqa: BLE001 - a failed pass must be rolled back and recorded.
-        session.rollback()
-        persisted = session.get(type(snapshot), snapshot.id)
-        if persisted is not None:
-            fail_pass(session, persisted, exc)
-        result.ok = False
-        return result
-    if classifier_escalation_alarm_threshold is not None:
-        from rumen.classifier.metrics import snapshot_payload
 
-        result.classifier_alarms = snapshot_payload(
-            snapshot, threshold=classifier_escalation_alarm_threshold
-        )["alarms"]
+    budgeted = BudgetedLlmCommand(llm_command, max_calls=max_llm_calls) if llm_command else None
+    with storage.classification() as classification:
+        result.classification_pass_id = classification.start_classification_pass(
+            report_metadata=classification_report_metadata(reports),
+            tau_class=tau_class,
+            classifier_path=classifier_path,
+        )
+        try:
+            with _phase("classify"):
+                result.classified = classify_pending_items(
+                    classification,
+                    reports=reports,
+                    llm_command=budgeted,
+                    tau_class=tau_class,
+                    out_of_scope=out_of_scope,
+                    commit_batch_size=commit_batch_size,
+                    classify_write_max_attempts=classify_write_max_attempts,
+                    classify_write_retry_backoff_seconds=classify_write_retry_backoff_seconds,
+                )
+            classification.complete_classification_pass()
+        except Exception as exc:
+            classification.fail_classification_pass("".join(traceback.format_exception(exc)))
+            result.fail(transient=isinstance(exc, OperationalError))
+            return result
+        if classifier_escalation_alarm_threshold is not None:
+            result.classifier_alarms = classification.classification_alarms(
+                classifier_escalation_alarm_threshold
+            )
     if budgeted is not None:
         result.llm_calls = budgeted.calls
         result.llm_failures = budgeted.failures
         result.llm_budget_tripped = budgeted.breaker_open or (
             budgeted.unexpected_calls >= budgeted.max_calls
         )
-    with _phase("keyword_filter"):
-        result.filtered = apply_keyword_filter(session, commit_batch_size=commit_batch_size)
-    with _phase("group"):
+    with _phase("keyword_filter"), storage.keyword_filter() as keyword_store:
+        result.filtered = filter_keywords(keyword_store, commit_batch_size=commit_batch_size)
+    with _phase("group"), storage.grouping() as grouping_store:
         result.grouped = group_pending(
-            session,
+            grouping_store,
             tau_high=tau_high,
             tau_low=tau_low,
             commit_batch_size=commit_batch_size,
@@ -384,8 +445,8 @@ def run_pipeline(
             now=now,
         )
     with _phase("rank"):
-        ranked = rank_topic_entities(
-            session,
+        ranked = rank_stored_topics(
+            storage,
             profile,
             now=now,
             lambda_mmr=mmr_lambda,
@@ -395,15 +456,21 @@ def run_pipeline(
             commit_batch_size=commit_batch_size,
         )
     result.ranked_count = len(ranked)
+    try:
+        from importlib import import_module
+
+        hook = getattr(
+            import_module(f"{__package__}._operator_cli"),
+            "run_post_pipeline_hooks",
+            None,
+        )
+        if callable(hook):
+            hook(storage)
+    except ModuleNotFoundError:
+        pass
+    except Exception as exc:
+        logger.warning("post-run hook failed (%s)", type(exc).__name__)
     return result
-
-
-def _existing_digest(
-    session: Session, period_start: datetime, period_end: datetime
-) -> Digest | None:
-    return session.scalars(
-        select(Digest).where(Digest.period_start == period_start, Digest.period_end == period_end)
-    ).first()
 
 
 def run_digest(
@@ -420,55 +487,125 @@ def run_digest(
     local_polish: bool = False,
     local_model_id: str | None = None,
 ) -> Digest:
+    store = SqlAlchemyCurationStore(session)
+    digest = run_digest_with_store(
+        store,
+        period_start=period_start,
+        period_end=period_end,
+        llm_command=llm_command,
+        top_n=top_n,
+        force=force,
+        extractive=extractive,
+        section_map=section_map,
+        model_used=model_used,
+        local_polish=local_polish,
+        local_model_id=local_model_id,
+    )
+    return store.legacy_digest(digest.id)
+
+
+def run_digest_with_store(
+    store: CurationStore,
+    *,
+    period_start: datetime,
+    period_end: datetime,
+    llm_command: LlmCommand | None = None,
+    top_n: int = 20,
+    force: bool = False,
+    extractive: bool = True,
+    section_map: dict[str, str] | None = None,
+    model_used: str = "unspecified",
+    local_polish: bool = False,
+    local_model_id: str | None = None,
+) -> StoredDigest:
     """Produce exactly one digest per period. Re-invocation is a no-op unless ``force``.
 
     Defaults to the **extractive** zero-LLM path (D-17) — the digest no longer hard-depends
     on a hosted LLM. ``extractive=False`` uses the LLM-synthesis path and requires
     ``llm_command`` (raises ``ValueError`` otherwise)."""
-    existing = _existing_digest(session, period_start, period_end)
+    existing = store.find_digest(period_start, period_end)
     if existing is not None and not force:
         return existing
 
-    entity_ids = list(
-        session.scalars(
-            select(TopicEntity.id)
-            .where(topic_entity_not_fully_source_deleted())
-            # Portable NULLS-LAST: ranked entities (is_(None) → False) sort first.
-            .order_by(TopicEntity.rank_position.is_(None), TopicEntity.rank_position.asc())
-            .limit(top_n)
-        )
-    )
-    suppressed_count = session.scalar(
-        select(func.count(DroppedItem.id)).where(
-            DroppedItem.dropped_at >= period_start, DroppedItem.dropped_at < period_end
-        )
-    )
+    entity_ids, suppressed_count = store.digest_inputs(period_start, period_end, top_n)
     if extractive:
-        digest = synthesize_digest_extractive(
-            session,
+        digest = synthesize_extractive_with_store(
+            store,
             entity_ids=entity_ids,
             period_start=period_start,
             period_end=period_end,
             llm_command=llm_command,
             section_map=section_map,
-            suppressed_count=suppressed_count or 0,
+            suppressed_count=suppressed_count,
         )
         if local_polish and llm_command is not None and local_model_id is not None:
-            return polish_extractive_digest(
-                session, digest=digest, llm_command=llm_command, model_used=local_model_id
+            polished = polish_digest_with_store(
+                store, digest=digest, llm_command=llm_command, model_used=local_model_id
             )
+            return polished or digest
         return digest
     if llm_command is None:
         raise ValueError("run_digest(extractive=False) requires an llm_command")
-    return synthesize_digest(
-        session,
+    return synthesize_with_store(
+        store,
         llm_command=llm_command,
         entity_ids=entity_ids,
         period_start=period_start,
         period_end=period_end,
-        suppressed_count=suppressed_count or 0,
+        suppressed_count=suppressed_count,
         model_used=model_used,
     )
+
+
+@dataclass(slots=True)
+class TitlesGenerateResult:
+    eligible: int = 0
+    processed: int = 0
+    heuristic_success: int = 0
+    ladder_success: int = 0
+    deferred: int = 0
+    budget_exhausted: int = 0
+
+
+def run_titles_generate(session: Session, config: PipelineConfig) -> TitlesGenerateResult:
+    return run_titles_generate_with_store(SqlAlchemyCurationStore(session), config)
+
+
+def run_titles_generate_with_store(
+    store: CurationStore, config: PipelineConfig
+) -> TitlesGenerateResult:
+    threshold = config.title_pregeneration_relevance_threshold
+    eligible, entity_ids = store.title_candidates(
+        threshold, config.title_pregeneration_max_entities
+    )
+    result = TitlesGenerateResult(eligible=eligible)
+    budget = None
+    if config.llm_command is not None:
+        limit = config.title_pregeneration_max_llm_calls
+        budget = BudgetedLlmCommand(
+            config.llm_command, max_calls=limit, max_consecutive_failures=limit
+        )
+
+    for entity_id in entity_ids:
+        entity = store.title_candidate(entity_id, threshold)
+        if entity is None:
+            continue
+        calls_before = budget.calls if budget is not None else 0
+        title = resolve_display_title(entity, entity.sources, budget, defer_on_failure=True)
+        result.processed += 1
+        if title is None:
+            if budget is not None and calls_before >= budget.max_calls:
+                result.budget_exhausted += 1
+            continue
+
+        if store.save_generated_title(entity_id, entity.updated_at, threshold, title):
+            if budget is not None and budget.calls > calls_before:
+                result.ladder_success += 1
+            else:
+                result.heuristic_success += 1
+
+    result.deferred = result.eligible - result.heuristic_success - result.ladder_success
+    return result
 
 
 def run_taxonomy_audit(
@@ -480,12 +617,31 @@ def run_taxonomy_audit(
     duplicate_similarity_threshold: float = 0.92,
     audit_run_id: str | None = None,
 ) -> TaxonomyAuditResult:
+    return run_taxonomy_audit_with_store(
+        SqlAlchemyCurationStore(session),
+        llm_command=llm_command,
+        crowded_item_threshold=crowded_item_threshold,
+        sparse_item_threshold=sparse_item_threshold,
+        duplicate_similarity_threshold=duplicate_similarity_threshold,
+        audit_run_id=audit_run_id,
+    )
+
+
+def run_taxonomy_audit_with_store(
+    store: CurationStore,
+    *,
+    llm_command: LlmCommand | None,
+    crowded_item_threshold: int = 100,
+    sparse_item_threshold: int = 0,
+    duplicate_similarity_threshold: float = 0.92,
+    audit_run_id: str | None = None,
+) -> TaxonomyAuditResult:
     """Run the separate D-23 scheduled maintenance job (never part of ``rumen run``)."""
-    from rumen.taxonomy.audit import run_taxonomy_audit as _run_taxonomy_audit
+    from rumen.taxonomy.audit import audit_taxonomy
 
     with _phase("taxonomy-audit"):
-        return _run_taxonomy_audit(
-            session,
+        return audit_taxonomy(
+            store,
             llm_command=llm_command,
             crowded_item_threshold=crowded_item_threshold,
             sparse_item_threshold=sparse_item_threshold,

@@ -173,7 +173,7 @@ class RssAtomAdapter:
         return self.fetch_new_with_state(since, None).items
 
     def fetch_new_with_state(self, since: datetime | None, state: dict | None) -> FetchResult:
-        del since  # Feed windows are replayed; DB identity deduplication is the cursor.
+        del since
         if self._transport is not None:
             _validate_public_https_url(self.feed_url, self._resolver)
         previous = self._validate_state(state)

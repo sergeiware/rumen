@@ -36,6 +36,36 @@ def record_classification_review(
     out_of_scope: frozenset[str] = frozenset(),
     route: str | None = None,
 ) -> ClassificationCorrection:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return SqlAlchemyCurationStore(session).legacy_record_classification_review(
+        item_table=item_table,
+        item_id=item_id,
+        facet=facet,
+        corrected_concept_ids=corrected_concept_ids,
+        actor=actor,
+        rationale=rationale,
+        source=source,
+        classifier_context=classifier_context,
+        out_of_scope=out_of_scope,
+        route=route,
+    )
+
+
+def _record_classification_review(
+    session: Session,
+    *,
+    item_table: str,
+    item_id: int,
+    facet: str,
+    corrected_concept_ids: Iterable[int],
+    actor: str,
+    rationale: str,
+    source: str,
+    classifier_context: dict | None = None,
+    out_of_scope: frozenset[str] = frozenset(),
+    route: str | None = None,
+) -> ClassificationCorrection:
     """Accept one complete human facet review and replace its current projection.
 
     Validation happens before any mutation.  The event, prior-event supersession, and

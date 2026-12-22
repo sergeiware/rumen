@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 import json
-import os
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
 
 from rumen.adapters.base import RawItem
+from rumen.adapters.github_auth import resolve_github_token
 from rumen.net_safety import open_public_request
 
 Fetcher = Callable[[urllib.request.Request], str]
@@ -40,11 +40,7 @@ class GitHubRepositoryAdapter:
         return f"https://api.github.com/repos/{self.repo}"
 
     def fetch_new(self, since: datetime | None) -> list[RawItem]:
-        token = os.environ.get(self.token_env)
-        if not token:
-            raise GitHubRepositoryFetchError(
-                f"GitHub token environment variable {self.token_env!r} is unset"
-            )
+        token = resolve_github_token(self.token_env, error_type=GitHubRepositoryFetchError)
         request = urllib.request.Request(
             self.repository_url(),
             headers={
@@ -55,8 +51,8 @@ class GitHubRepositoryAdapter:
         )
         try:
             payload = json.loads(self._fetcher(request))
-        except (OSError, ValueError, json.JSONDecodeError) as exc:
-            raise GitHubRepositoryFetchError("GitHub repository request failed") from exc
+        except (OSError, ValueError):
+            raise GitHubRepositoryFetchError("GitHub repository request failed") from None
         item = self._map_repository(payload)
         return [item] if since is None or item.published_at > since else []
 

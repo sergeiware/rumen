@@ -13,6 +13,7 @@ from rumen.models import (
     MergeLog,
     TopicEntity,
 )
+from rumen.storage import SqlAlchemyCurationStore
 
 _BASE = datetime(2026, 7, 10, tzinfo=UTC)
 
@@ -50,7 +51,7 @@ def _make_two_pointer_entity(session) -> TopicEntity:
 def test_every_merge_writes_a_merge_log_row(session) -> None:
     entity = _make_two_pointer_entity(session)
     logs = session.query(MergeLog).filter_by(action="merge").all()
-    assert len(logs) == 2  # one per attached pointer (seed + merge)
+    assert len(logs) == 2
     assert all(log.match_method == "stable_id" for log in logs)
     assert all(log.topic_entity_id == entity.id for log in logs)
     assert all(log.evidence["stable_id_value"] == "owner/repo" for log in logs)
@@ -66,7 +67,6 @@ def test_unmerge_splits_into_fresh_entity_and_logs(session) -> None:
     assert session.query(TopicEntity).count() == 2
     assert session.get(FeedItem, tweet.id).topic_entity_id == fresh.id
     assert session.query(MergeLog).filter_by(action="unmerge").count() == 1
-    # both entities recompute their source_count
     assert session.get(TopicEntity, entity.id).source_count == 1
     assert fresh.source_count == 1
 
@@ -80,16 +80,13 @@ def test_unmerge_records_non_duplicate_and_keeps_feedback_on_survivor(session) -
     unmerge_item(session, tweet)
     session.commit()
 
-    # non_duplicate override recorded so the pair does not auto re-merge.
     cand = session.query(MergeCandidate).one()
     assert cand.status == "rejected"
-    # feedback stays on the surviving (original) entity.
     fb = session.query(FeedFeedback).one()
     assert fb.topic_entity_id == entity.id
 
 
 def test_rejected_candidate_blocks_remerge_in_residue(session) -> None:
-    # Two near-identical no-ID entities that would band-merge, but pre-marked non_duplicate.
     _add(
         session,
         "reddit",
@@ -107,11 +104,37 @@ def test_rejected_candidate_blocks_remerge_in_residue(session) -> None:
         offset=1,
     )
     session.commit()
-    group_pending(session, embed=False)  # identity pass only → 2 entities
+    group_pending(session, embed=False)
     a, b = session.query(TopicEntity).order_by(TopicEntity.id).all()
     record_non_duplicate(session, a, b, resolved_by="human")
     session.commit()
 
-    # Re-run grouping with embeddings — the rejected pair must not auto-merge.
     group_pending(session, tau_high=0.9, tau_low=0.4)
     assert session.query(TopicEntity).count() == 2
+
+
+def test_given_grouped_pointer_when_split_through_store_then_provenance_and_veto_commit(
+    session,
+) -> None:
+    original_id = _make_two_pointer_entity(session).id
+    item_id = session.query(FeedItem).filter_by(source_id="t1").one().id
+    store = SqlAlchemyCurationStore(session.get_bind())
+    session.rollback()
+
+    fresh_id = store.split_group_item(item_id)
+
+    assert session.get(FeedItem, item_id).topic_entity_id == fresh_id
+    assert (
+        session.query(MergeLog)
+        .filter_by(feed_item_id=item_id, action="unmerge")
+        .one()
+        .topic_entity_id
+        == original_id
+    )
+    assert (
+        session.query(MergeCandidate)
+        .filter_by(entity_a_id=original_id, entity_b_id=fresh_id)
+        .one()
+        .status
+        == "rejected"
+    )

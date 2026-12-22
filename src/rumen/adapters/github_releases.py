@@ -6,7 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from xml.etree import ElementTree
 
-from rumen.net_safety import open_public_request
+from rumen.adapters.http_retry import read_public_text
 
 _ATOM = "{http://www.w3.org/2005/Atom}"
 
@@ -14,8 +14,7 @@ Fetcher = Callable[[str], str]
 
 
 def _http_get(url: str) -> str:
-    with open_public_request(url, timeout=30) as resp:
-        return resp.read().decode("utf-8")
+    return read_public_text(url)
 
 
 class GitHubReleasesAdapter:
@@ -26,10 +25,6 @@ class GitHubReleasesAdapter:
         self._fetcher = fetcher or _http_get
 
     def source_name(self) -> str:
-        # Per-repo identity, NOT the bare type: source_name is the high-water-mark cursor key
-        # AND the dedup namespace, so every tracked repo must be distinct. A shared
-        # "github_releases" would make all repos share one cursor (dropping later repos'
-        # releases) and collide on identical tags (e.g. two repos shipping "v1.0.0").
         return f"github_releases:{self.repo}"
 
     def feed_url(self) -> str:

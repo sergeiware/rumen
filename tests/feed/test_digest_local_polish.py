@@ -5,11 +5,13 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 
-from sqlalchemy import select
+from sqlalchemy import event, select
+from sqlalchemy.orm import ORMExecuteState, Session
 
 from rumen.embeddings import HashingEmbeddingProvider, encode_embedding
-from rumen.jobs import run_digest
-from rumen.models import DigestEntity, FeedItem, TopicEntity
+from rumen.jobs import run_digest, run_digest_with_store
+from rumen.models import Digest, DigestEntity, FeedItem, TopicEntity
+from rumen.storage import SqlAlchemyCurationStore
 
 _NOW = datetime(2026, 7, 19, tzinfo=UTC)
 
@@ -99,6 +101,43 @@ def test_given_valid_local_polish_when_digest_runs_then_only_prose_changes(sessi
             select(DigestEntity.topic_entity_id).where(DigestEntity.digest_id == digest.id)
         )
     ) == [entity.id]
+
+
+def test_given_receipt_read_failure_after_polish_commit_when_digest_runs_then_returns_saved_polish(
+    session: Session,
+) -> None:
+    entity = _seed(session)
+    llm = _Response(_polished_response(entity.canonical_url, ["https://example.invalid/source"]))
+    polish_committed = False
+
+    @event.listens_for(session, "after_commit")
+    def record_polish_commit(_session: Session) -> None:
+        nonlocal polish_committed
+        polish_committed = llm.calls > 0
+
+    @event.listens_for(session, "do_orm_execute")
+    def fail_expired_row_read(state: ORMExecuteState) -> None:
+        if polish_committed and state.is_column_load:
+            raise RuntimeError("receipt read failed after polish commit")
+
+    outcome = run_digest_with_store(
+        SqlAlchemyCurationStore(session),
+        period_start=_NOW,
+        period_end=_NOW,
+        llm_command=llm,
+        local_polish=True,
+        local_model_id="fixture-local@q4",
+    )
+
+    assert polish_committed
+    with Session(session.get_bind()) as reader:
+        saved = reader.scalars(select(Digest)).one()
+        assert saved.model_used == "fixture-local@q4"
+        assert "Polished summary." in saved.content_markdown
+        assert outcome.id == saved.id
+        assert outcome.model_used == saved.model_used
+        assert outcome.content_json == saved.content_json
+        assert outcome.content_markdown == saved.content_markdown
 
 
 def test_given_disabled_polish_or_no_local_model_when_digest_runs_then_no_command_is_called(

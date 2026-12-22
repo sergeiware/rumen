@@ -23,7 +23,7 @@ def test_hashing_provider_is_deterministic_and_384_dim() -> None:
     a = provider.embed(["retrieval augmented generation"])
     b = provider.embed(["retrieval augmented generation"])
     assert a.shape == (1, EMBEDDING_DIM)
-    assert np.array_equal(a, b)  # deterministic across calls
+    assert np.array_equal(a, b)
 
 
 def test_shared_vocabulary_is_more_similar_than_disjoint() -> None:
@@ -67,7 +67,16 @@ def test_cosine_of_zero_vector_is_zero() -> None:
     reason="MiniLM model load is heavy — set RUMEN_TEST_MINILM=1 (with the embeddings extra) to run",
 )
 @pytest.mark.unconstrained_memory
-def test_sentence_transformer_provider_emits_384_dim_normalized() -> None:
+def test_sentence_transformer_provider_emits_384_dim_normalized(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    for name in (
+        "RAYON_NUM_THREADS",
+        "OMP_NUM_THREADS",
+        "OPENBLAS_NUM_THREADS",
+    ):
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("TOKENIZERS_PARALLELISM", "false")
     vecs = SentenceTransformerProvider().embed(["retrieval augmented generation", "different"])
     assert vecs.shape == (2, EMBEDDING_DIM)
     assert vecs.dtype == np.float32

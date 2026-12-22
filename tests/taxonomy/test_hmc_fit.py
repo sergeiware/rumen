@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import replace
 from datetime import UTC, datetime
@@ -18,6 +19,7 @@ from rumen.taxonomy.hmc.fit import (
     fit_facet,
     load_bootstrap_examples,
     load_facet_parents,
+    load_report_bundle,
     save_report_bundle,
 )
 
@@ -164,3 +166,47 @@ def test_given_live_hmc_method_when_loading_fit_examples_then_it_is_neither_boot
     from rumen.taxonomy.hmc.gold_eval import load_human_gold_examples
 
     assert load_human_gold_examples(session, facet="topic") == []
+
+
+class _OtherEmbedder:
+    """A 384-dim embedder with a different identity: the dimension guard cannot tell it apart."""
+
+    def embed(self, texts: list[str]) -> np.ndarray:
+        return HashingEmbeddingProvider().embed(texts)
+
+
+def _saved_bundle(tmp_path):
+    report = fit_facet(
+        "topic",
+        [BootstrapExample("one", "alpha", 1, 0.9)],
+        provider=HashingEmbeddingProvider(),
+        gate=lambda _labels, _probabilities: CleanlabGateResult((0,), ()),
+    )
+    bundle = tmp_path / "bundle"
+    save_report_bundle({"topic": report}, bundle)
+    return bundle
+
+
+def test_given_bundle_fit_with_one_embedder_when_loaded_with_same_then_loads(tmp_path) -> None:
+    bundle = _saved_bundle(tmp_path)
+
+    reports = load_report_bundle(bundle, provider=HashingEmbeddingProvider())
+
+    assert reports is not None and reports["topic"].classifier is not None
+
+
+def test_given_bundle_fit_with_one_embedder_when_loaded_with_another_then_refuses(tmp_path) -> None:
+    bundle = _saved_bundle(tmp_path)
+
+    with pytest.raises(ValueError, match="fit with embedder"):
+        load_report_bundle(bundle, provider=_OtherEmbedder())
+
+
+def test_given_bundle_manifest_without_embedder_when_loaded_then_refuses(tmp_path) -> None:
+    bundle = _saved_bundle(tmp_path)
+    manifest = json.loads((bundle / "manifest.json").read_text())
+    del manifest["embedder"]
+    (bundle / "manifest.json").write_text(json.dumps(manifest))
+
+    with pytest.raises(ValueError, match="records no embedder"):
+        load_report_bundle(bundle, provider=HashingEmbeddingProvider())

@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+{% block title %}Run status{% endblock %}
+{% block content %}
+<h1>Run status</h1>
+<section aria-labelledby="ingestion-heading">
+  <h2 id="ingestion-heading">Recent ingestion runs</h2>
+  {% if runs %}
+  <div class="table-scroll">
+    <table aria-labelledby="ingestion-heading">
+      <thead><tr><th scope="col">Source</th><th scope="col">Status</th><th scope="col">High-water mark</th></tr></thead>
+      <tbody>
+        {% for run in runs %}
+        <tr><td>{{ run.source }}</td><td>{{ run.status }}</td><td>{{ run.high_water_mark or '—' }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>No ingestion runs yet.</p>
+  {% endif %}
+</section>
+<section aria-labelledby="maintenance-heading">
+  <h2 id="maintenance-heading">Recent maintenance runs</h2>
+  {% if maintenance %}
+  <div class="table-scroll">
+    <table aria-labelledby="maintenance-heading">
+      <thead><tr><th scope="col">Source</th><th scope="col">Status</th><th scope="col">Checked</th><th scope="col">Purged</th></tr></thead>
+      <tbody>
+        {% for run in maintenance %}
+        <tr><td>{{ run.source }}</td><td>{{ run.status }}</td><td>{{ run.items_checked }}</td><td>{{ run.items_purged }}</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% else %}
+  <p>No maintenance runs yet.</p>
+  {% endif %}
+</section>
+{% if stale_views %}
+<section aria-labelledby="views-heading">
+  <h2 id="views-heading">Saved views with stale filters</h2>
+  <ul>
+    {% for view in stale_views %}
+    <li>{{ view.name }} (concept IDs {{ view.concept_ids | join(', ') }})</li>
+    {% endfor %}
+  </ul>
+</section>
+{% endif %}
+{% endblock %}

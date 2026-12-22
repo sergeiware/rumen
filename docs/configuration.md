@@ -68,7 +68,9 @@ currently do not. Required fields below have no default.
 A lowercase profile matches `^[a-z0-9][a-z0-9_-]*$`. Applicable profiles must be
 unique within Hacker News, RSS, Paperpile, Spotify and enabled Reddit sources.
 YouTube playlist IDs must be unique. Environment names match
-`^[A-Za-z_][A-Za-z0-9_]*$`; put credential values in that variable, never JSON.
+`^[A-Za-z_][A-Za-z0-9_]*$`. Set credential values through the named environment
+variable. The authenticated GitHub adapters can also use the
+[GitHub CLI login](environment.md) when the variable is unset or blank.
 
 Enabled `reddit_subreddits` settings:
 
@@ -126,6 +128,7 @@ Cache adapters require compatible existing upstream databases, not arbitrary SQL
 | --- | --- | --- | --- | --- |
 | `classifier_escalation_alarm_threshold` | number | **required** | Explicit number in [0,1], boolean rejected. Alarm sensitivity for completed facet escalation rate. | `0.25` |
 | `classifier_path` | string or null | `null` | Unchecked path to fitted per-facet classifier bundle. Missing bundle leaves deterministic rules and constrained LLM fallback. | `"artifacts/classifier"` |
+| `tier1_embedder` | `"default"` or `"minilm"` | `"default"` | Embedder for the tier-1 classifier fit and bundle load only. `minilm` requires the `embeddings` extra and fails loudly without it. A bundle records its embedder and refuses to load under a different one. | `"minilm"` |
 | `classify_write_max_attempts` | integer | `3` | Unchecked; use positive count. Per-row transient write retries. | `3` |
 | `classify_write_retry_backoff_seconds` | number | `1.0` | Unchecked; use nonnegative seconds between retries. | `1.0` |
 | `tau_class` | number | `0.75` | Unchecked; confidence gate for classifier acceptance; use [0,1]. | `0.8` |
@@ -140,6 +143,9 @@ Cache adapters require compatible existing upstream databases, not arbitrary SQL
 | --- | --- | --- | --- | --- |
 | `digest_top_n` | integer | `20` | Unchecked; top ranked entities considered for digest. | `10` |
 | `digest_section_map` | string-to-string object | `{}` | Unchecked; lowercase topic label (legacy category fallback) to section override. | `{"tools":"active_tool_updates"}` |
+| `title_pregeneration_relevance_threshold` | number | `0.25` | Inclusive relevance cutoff in `[-1, 1]` for `rumen titles-generate`. | `0.35` |
+| `title_pregeneration_max_entities` | integer | `60` | Nonnegative cap on ranked entities attempted per invocation. | `30` |
+| `title_pregeneration_max_llm_calls` | integer | `20` | Nonnegative cap on fallback ladder invocations per run. Zero allows deterministic titles only. | `10` |
 | `mmr_lambda` | number | `0.5` | Unchecked; relevance/diversity tradeoff, use [0,1]. | `0.6` |
 | `exploration_fraction` | number | `0.12` | Unchecked; share of ranking slots for exploration, use [0,1]. | `0.1` |
 | `half_life_days` | string-to-number object | `{}` | Unchecked; per-category decay half-lives, use positive days. | `{"tools":7.0}` |
@@ -147,6 +153,15 @@ Cache adapters require compatible existing upstream databases, not arbitrary SQL
 
 Digest sections are `active_tool_updates`, `immediate_techniques` and
 `horizon_developments`; use one of these as a section-map value.
+
+Run `rumen titles-generate --config PATH` after ranking. It reports six JSON
+counts. `eligible` is the starting count and `processed` counts attempted rows.
+`heuristic_success` includes titles copied from the canonical title and titles
+derived deterministically. `ladder_success` counts titles resolved through the
+configured LLM. `deferred` counts eligible rows the job did not update, including
+those beyond the entity cap. `budget_exhausted` counts attempted rows that needed
+the ladder after the call cap was reached. Successful updates commit as the job
+progresses. Rows with unresolved titles remain eligible for later runs.
 
 ## LLM commands
 
@@ -221,7 +236,10 @@ the invoking session, not rumen, executes that plan.
 | `actionability_llm_commands` | array of string arrays | inherited `llm_commands` | Actionability-specific fallback override; same local tier and timeout. | `[["python","model_bridge.py"]]` |
 | `actionability_max_calls` | integer | `200` | 1..100000, independent judging budget. | `100` |
 | `backlog_max_age_days` | integer | `30` | 1..3650, candidate age window. | `30` |
-| `backlog_max_rank_position` | integer | `20` | 0..100000, rank eligibility cutoff. | `20` |
+| `backlog_max_rank_position` | integer | `60` | 0..100000, rank eligibility cutoff. | `60` |
+| `backlog_auto_accept_score` | integer | `70` | 0..100, must exceed `backlog_auto_defer_score`; auto-review acceptance cutoff. | `70` |
+| `backlog_auto_defer_score` | integer | `40` | 0..100; auto-review deferral cutoff. | `40` |
+| `backlog_require_human_approval` | boolean | `true` | When `true` (default), `rumen backlog auto-review` leaves accepted proposals held until an explicit `rumen backlog release`. Set `false` to release accepted proposals into configured task stores automatically without human approval. | `true` |
 
 A target object has exactly three nonempty string fields: `beads_repo_identity`,
 `task_store`, `template_revision`. Identity and revision cannot contain `::`.

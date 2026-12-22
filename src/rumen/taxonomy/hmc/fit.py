@@ -5,27 +5,37 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.classifier.tier1_embedding import FacetHMCClassifier
-from rumen.embeddings import EmbeddingProvider, get_default_provider
-from rumen.models import FeedItem, ItemConcept, SkosConcept, SkosRelation, TopicEntity
+from rumen.classifier.tier1_head import (
+    FacetLinearHeadClassifier,
+    HeadCalibration,
+    calibrate_threshold,
+)
+from rumen.embeddings import EmbeddingProvider, embedder_identity, get_default_provider
+from rumen.storage import SqlAlchemyCurationStore
 from rumen.taxonomy.hmc.cleanlab_gate import CleanlabGateResult, gate_label_issues
 from rumen.taxonomy.hmc.gold_eval import (
     GoldEvaluation,
     GoldExample,
     evaluate_gold_set,
-    load_human_gold_examples,
+    gold_examples_from_store,
 )
+
+if TYPE_CHECKING:
+    from rumen.storage import CurationStore
 
 logger = logging.getLogger(__name__)
 
 _MANIFEST = "manifest.json"
+SEED_METHODS = {"llm": "bootstrap:seed-llm", "rule": "bootstrap:seed-rule"}
+MODELS = ("centroid", "head")
 
 
 @dataclass(frozen=True)
@@ -43,13 +53,15 @@ class FacetFitReport:
     """Fit/gate/evaluation result for one facet, including Tier-1 eligibility."""
 
     facet: str
-    classifier: FacetHMCClassifier | None
+    classifier: FacetHMCClassifier | FacetLinearHeadClassifier | None
     n_bootstrap: int
     n_after_gate: int
     n_excluded: int
     gold_evaluation: GoldEvaluation
     tier1_eligible: bool
     skipped: bool
+    model: str = "centroid"
+    calibration: HeadCalibration | None = None
 
     def assign_for_tier1(self, text: str, *, path_consistency_floor: float) -> dict[int, float]:
         """Return only auto-acceptable assignments; ineligible facets fall through to Tier-2."""
@@ -91,6 +103,8 @@ def save_report_bundle(reports: dict[str, FacetFitReport], path: str | Path) -> 
             "n_excluded": report.n_excluded,
             "tier1_eligible": report.tier1_eligible,
             "skipped": report.skipped,
+            "model": report.model,
+            "calibration": asdict(report.calibration) if report.calibration else None,
             "gold_evaluation": {
                 "precision": evaluation.precision,
                 "recall": evaluation.recall,
@@ -101,9 +115,33 @@ def save_report_bundle(reports: dict[str, FacetFitReport], path: str | Path) -> 
                 "evaluated": evaluation.evaluated,
             },
         }
-    (bundle / _MANIFEST).write_text(
-        json.dumps({"version": 1, "facets": facets}, indent=2, sort_keys=True)
-    )
+    fitted = next((r.classifier for r in reports.values() if r.classifier is not None), None)
+    manifest = {"version": 1, "facets": facets}
+    if fitted is not None:
+        manifest["embedder"] = embedder_identity(fitted.provider)
+    (bundle / _MANIFEST).write_text(json.dumps(manifest, indent=2, sort_keys=True))
+
+
+def _require_matching_embedder(
+    manifest: dict, provider: EmbeddingProvider, facet_data: dict
+) -> None:
+    """Refuse a bundle fitted under a different embedder than the one loading it.
+
+    Every provider emits 384-dim vectors, so the dimension guard cannot catch a mix-up: the
+    centroids would load and score garbage."""
+    if not any(data.get("member") for data in facet_data.values()):
+        return
+    recorded = manifest.get("embedder")
+    if recorded is None:
+        raise ValueError(
+            "HMC bundle manifest records no embedder; refit with `rumen fit-classifier`"
+        )
+    current = embedder_identity(provider)
+    if recorded != current:
+        raise ValueError(
+            f"HMC bundle was fit with embedder {recorded} but is loaded with {current}; "
+            "refit, or set tier1_embedder to match"
+        )
 
 
 def load_report_bundle(
@@ -119,14 +157,19 @@ def load_report_bundle(
         facet_data = manifest["facets"]
         if manifest.get("version") != 1 or not isinstance(facet_data, dict):
             raise ValueError("unsupported HMC bundle manifest")
+        _require_matching_embedder(manifest, provider or get_default_provider(), facet_data)
         reports: dict[str, FacetFitReport] = {}
         for facet, data in facet_data.items():
             evaluation = GoldEvaluation(facet, **data["gold_evaluation"])
             member = data.get("member")
             classifier = None
+            model = data.get("model", "centroid")
+            if model not in MODELS:
+                raise ValueError(f"unknown HMC bundle model {model!r} for {facet}")
             if member is not None:
                 _validate_bundle_name(member, kind="member")
-                classifier = FacetHMCClassifier.load(bundle / member, provider=provider)
+                model_class = FacetLinearHeadClassifier if model == "head" else FacetHMCClassifier
+                classifier = model_class.load(bundle / member, provider=provider)
                 if classifier.facet != facet:
                     raise ValueError(f"HMC bundle member facet mismatch for {facet}")
             reports[facet] = FacetFitReport(
@@ -138,6 +181,8 @@ def load_report_bundle(
                 evaluation,
                 bool(data["tier1_eligible"]),
                 bool(data["skipped"]),
+                model,
+                HeadCalibration(**data["calibration"]) if data.get("calibration") else None,
             )
         return reports
     except (KeyError, TypeError, json.JSONDecodeError, OSError) as exc:
@@ -158,6 +203,7 @@ def fit_facet(
     gold_precision_floor: float = 0.90,
     path_consistency_floor: float = 0.75,
     gate: Gate | None = None,
+    model: str = "centroid",
 ) -> FacetFitReport:
     """Fit one facet after the real cleanlab gate and evaluate on held-out human labels.
 
@@ -198,6 +244,18 @@ def fit_facet(
             True,
         )
 
+    if model not in MODELS:
+        raise ValueError(f"unknown tier-1 model {model!r}; expected one of {MODELS}")
+    if model == "head":
+        return _fit_head(
+            facet,
+            kept,
+            active_provider,
+            gold_examples,
+            gold_precision_floor,
+            n_bootstrap=len(bootstrap_examples),
+            n_excluded=len(gate_result.excluded_indices),
+        )
     classifier = FacetHMCClassifier(facet, active_provider, parents=parents).fit(
         [(example.text, example.concept_id) for example in kept]
     )
@@ -221,6 +279,62 @@ def fit_facet(
     )
 
 
+def _fit_head(
+    facet: str,
+    kept: list[BootstrapExample],
+    provider: EmbeddingProvider,
+    gold_examples: list[GoldExample],
+    gold_precision_floor: float,
+    *,
+    n_bootstrap: int,
+    n_excluded: int,
+) -> FacetFitReport:
+    """Fit the linear head, then set its threshold from out-of-fold gold precision.
+
+    The head is eligible only when the pooled out-of-fold precision lower bound reaches the
+    floor, and the report carries the out-of-fold figures, not in-sample ones.
+    """
+    head = FacetLinearHeadClassifier(facet, provider).fit(
+        [(example.text, example.concept_id) for example in kept]
+    )
+    calibration = None
+    evaluation = GoldEvaluation(facet, None, None, 0, 0, 0, 0, False)
+    if gold_examples:
+        probabilities = head.probabilities(
+            np.asarray(provider.embed([g.text for g in gold_examples]))
+        )
+        top = [head.labels[index] for index in probabilities.argmax(axis=1)]
+        calibration = calibrate_threshold(
+            probabilities.max(axis=1),
+            [concept in gold.concept_ids for concept, gold in zip(top, gold_examples, strict=True)],
+            n_gold_labels=sum(len(gold.concept_ids) for gold in gold_examples),
+            floor=gold_precision_floor,
+        )
+        head.threshold = calibration.threshold
+        evaluation = GoldEvaluation(
+            facet,
+            calibration.precision,
+            calibration.recall,
+            calibration.true_positives,
+            calibration.false_positives,
+            calibration.false_negatives,
+            len(gold_examples),
+            True,
+        )
+    return FacetFitReport(
+        facet,
+        head,
+        n_bootstrap,
+        len(kept),
+        n_excluded,
+        evaluation,
+        bool(calibration and calibration.eligible),
+        False,
+        "head",
+        calibration,
+    )
+
+
 def fit_facet_from_session(
     session: Session,
     *,
@@ -229,17 +343,58 @@ def fit_facet_from_session(
     noise_fraction: float = 0.2,
     gold_precision_floor: float = 0.90,
     path_consistency_floor: float = 0.75,
+    seed_existing: bool = False,
+    provisional_gold_path: str | Path | None = None,
+    teacher_file: str | Path | None = None,
+    model: str = "centroid",
 ) -> FacetFitReport:
-    """Assemble a facet from ``item_concepts`` bootstrap rows and its human gold rows."""
-    return fit_facet(
-        facet,
-        load_bootstrap_examples(session, facet=facet),
-        parents=load_facet_parents(session, facet=facet),
-        gold_examples=load_human_gold_examples(session, facet=facet),
+    return fit_facet_from_store(
+        SqlAlchemyCurationStore(session),
+        facet=facet,
         provider=provider,
         noise_fraction=noise_fraction,
         gold_precision_floor=gold_precision_floor,
         path_consistency_floor=path_consistency_floor,
+        seed_existing=seed_existing,
+        provisional_gold_path=provisional_gold_path,
+        teacher_file=teacher_file,
+        model=model,
+    )
+
+
+def fit_facet_from_store(
+    store: CurationStore,
+    *,
+    facet: str,
+    provider: EmbeddingProvider | None = None,
+    noise_fraction: float = 0.2,
+    gold_precision_floor: float = 0.90,
+    path_consistency_floor: float = 0.75,
+    seed_existing: bool = False,
+    provisional_gold_path: str | Path | None = None,
+    teacher_file: str | Path | None = None,
+    model: str = "centroid",
+) -> FacetFitReport:
+    """Assemble a facet from ``item_concepts`` bootstrap rows and its gold rows."""
+    gold_examples = gold_examples_from_store(
+        store, facet=facet, provisional_path=provisional_gold_path
+    )
+    return fit_facet(
+        facet,
+        bootstrap_examples_from_store(
+            store,
+            facet=facet,
+            seed_existing=seed_existing,
+            exclude_items={e.item_key for e in gold_examples if e.item_key is not None},
+            teacher_path=teacher_file,
+        ),
+        parents=store.training_facet_parents(facet),
+        gold_examples=gold_examples,
+        provider=provider,
+        noise_fraction=noise_fraction,
+        gold_precision_floor=gold_precision_floor,
+        path_consistency_floor=path_consistency_floor,
+        model=model,
     )
 
 
@@ -251,69 +406,141 @@ def fit_all_facets_from_session(
     noise_fraction: float = 0.2,
     gold_precision_floor: float = 0.90,
     path_consistency_floor: float = 0.75,
+    seed_existing: bool = False,
+    provisional_gold_path: str | Path | None = None,
+    teacher_file: str | Path | None = None,
+    model: str = "centroid",
+) -> dict[str, FacetFitReport]:
+    return fit_all_facets_from_store(
+        SqlAlchemyCurationStore(session),
+        facets=facets,
+        provider=provider,
+        noise_fraction=noise_fraction,
+        gold_precision_floor=gold_precision_floor,
+        path_consistency_floor=path_consistency_floor,
+        seed_existing=seed_existing,
+        provisional_gold_path=provisional_gold_path,
+        teacher_file=teacher_file,
+        model=model,
+    )
+
+
+def fit_all_facets_from_store(
+    store: CurationStore,
+    *,
+    facets: Iterable[str] | None = None,
+    provider: EmbeddingProvider | None = None,
+    noise_fraction: float = 0.2,
+    gold_precision_floor: float = 0.90,
+    path_consistency_floor: float = 0.75,
+    seed_existing: bool = False,
+    provisional_gold_path: str | Path | None = None,
+    teacher_file: str | Path | None = None,
+    model: str = "centroid",
 ) -> dict[str, FacetFitReport]:
     """Fit one classifier per requested/bootstrap-present facet."""
     if facets is None:
-        facets = session.scalars(
-            select(ItemConcept.facet).where(ItemConcept.method.startswith("bootstrap:")).distinct()
-        ).all()
+        facets = store.training_facets(seed_existing=seed_existing)
     return {
-        facet: fit_facet_from_session(
-            session,
+        facet: fit_facet_from_store(
+            store,
             facet=facet,
             provider=provider,
             noise_fraction=noise_fraction,
             gold_precision_floor=gold_precision_floor,
             path_consistency_floor=path_consistency_floor,
+            seed_existing=seed_existing,
+            provisional_gold_path=provisional_gold_path,
+            teacher_file=teacher_file,
+            model=model,
         )
         for facet in sorted(set(facets))
     }
 
 
-def load_bootstrap_examples(session: Session, *, facet: str) -> list[BootstrapExample]:
-    """Read only T-16 ``bootstrap:`` item-concept assignments for one facet."""
-    labels = session.scalars(
-        select(ItemConcept).where(
-            ItemConcept.facet == facet,
-            ItemConcept.method.startswith("bootstrap:"),
+def load_bootstrap_examples(
+    session: Session,
+    *,
+    facet: str,
+    seed_existing: bool = False,
+    exclude_items: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+    teacher_path: str | Path | None = None,
+) -> list[BootstrapExample]:
+    return bootstrap_examples_from_store(
+        SqlAlchemyCurationStore(session),
+        facet=facet,
+        seed_existing=seed_existing,
+        exclude_items=exclude_items,
+        teacher_path=teacher_path,
+    )
+
+
+def bootstrap_examples_from_store(
+    store: CurationStore,
+    *,
+    facet: str,
+    seed_existing: bool = False,
+    exclude_items: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+    teacher_path: str | Path | None = None,
+) -> list[BootstrapExample]:
+    """Read T-16 ``bootstrap:`` assignments, plus (when asked) the existing ``llm``/``rule`` rows.
+
+    Seeded rows are read in place under the distinct methods in ``SEED_METHODS``; the stored
+    rows keep their production method so the cascade still reclassifies them. Items in
+    ``exclude_items`` (the gold set) are never trained on.
+    """
+    examples = store.training_bootstrap_examples(
+        facet, seed_existing=seed_existing, exclude_items=exclude_items
+    )
+    if teacher_path is not None:
+        examples.extend(
+            teacher_examples_from_store(store, teacher_path, facet=facet, exclude=exclude_items)
         )
-    ).all()
-    examples: list[BootstrapExample] = []
-    for label in labels:
-        item = _load_item(session, label.item_table, label.item_id)
-        if item is not None and (text := _item_text(item)):
-            examples.append(
-                BootstrapExample(
-                    f"{label.item_table}:{label.item_id}:{label.concept_id}",
-                    text,
-                    label.concept_id,
-                    label.confidence,
-                )
-            )
     return examples
 
 
-def load_facet_parents(session: Session, *, facet: str) -> dict[int, set[int]]:
-    """Walk materialized SKOS ``broader``/``narrower`` edges to build parent paths."""
-    concept_ids = set(
-        session.scalars(select(SkosConcept.id).where(SkosConcept.facet == facet)).all()
+def load_teacher_examples(
+    session: Session,
+    path: str | Path,
+    *,
+    facet: str,
+    exclude: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+) -> list[BootstrapExample]:
+    return teacher_examples_from_store(
+        SqlAlchemyCurationStore(session), path, facet=facet, exclude=exclude
     )
-    parents: dict[int, set[int]] = {}
-    if not concept_ids:
-        return parents
-    relations = session.scalars(
-        select(SkosRelation).where(SkosRelation.relation_type.in_(("broader", "narrower")))
-    ).all()
-    for relation in relations:
-        if {relation.source_concept_id, relation.target_concept_id} - concept_ids:
+
+
+def teacher_examples_from_store(
+    store: CurationStore,
+    path: str | Path,
+    *,
+    facet: str,
+    exclude: set[tuple[str, int]] | frozenset[tuple[str, int]] = frozenset(),
+) -> list[BootstrapExample]:
+    selected = []
+    for line in Path(path).read_text().splitlines():
+        if not line.strip():
             continue
-        child, parent = (
-            (relation.source_concept_id, relation.target_concept_id)
-            if relation.relation_type == "broader"
-            else (relation.target_concept_id, relation.source_concept_id)
+        row = json.loads(line)
+        key = (row["item_table"], int(row["item_id"]))
+        if row["facet"] == facet and key not in exclude:
+            selected.append((key, row))
+    texts = store.training_item_texts([key for key, _ in selected])
+    return [
+        BootstrapExample(
+            f"{key[0]}:{key[1]}:{row['concept_id']}",
+            texts[key],
+            int(row["concept_id"]),
+            float(row["confidence"]),
         )
-        parents.setdefault(child, set()).add(parent)
-    return parents
+        for key, row in selected
+        if key in texts
+    ]
+
+
+def load_facet_parents(session: Session, *, facet: str) -> dict[int, set[int]]:
+    return SqlAlchemyCurationStore(session).training_facet_parents(facet)
 
 
 def _leave_one_out_probabilities(
@@ -345,17 +572,3 @@ def _leave_one_out_probabilities(
         weights = np.exp(logits)
         probabilities[index] = weights / np.sum(weights)
     return probabilities
-
-
-def _load_item(session: Session, item_table: str, item_id: int) -> FeedItem | TopicEntity | None:
-    if item_table == "feed_items":
-        return session.get(FeedItem, item_id)
-    if item_table == "topic_entities":
-        return session.get(TopicEntity, item_id)
-    return None
-
-
-def _item_text(item: FeedItem | TopicEntity) -> str:
-    if isinstance(item, FeedItem):
-        return f"{item.title or ''}\n{item.content or ''}".strip()
-    return item.canonical_title.strip()

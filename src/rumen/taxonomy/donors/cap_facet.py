@@ -24,7 +24,7 @@ def build_cap_facet(
     ``rights_confirmed`` is accepted here so deployment configuration travels with
     the adapter, while the graph intentionally remains usable in a private install.
     """
-    del rights_confirmed  # local use is independent of bundle redistribution rights
+    del rights_confirmed
     graph = Graph()
     graph.add((CAP_SCHEME, RDF.type, SKOS.ConceptScheme))
     graph.add((CAP_SCHEME, DCTERMS.identifier, Literal("cap-policy-issue")))

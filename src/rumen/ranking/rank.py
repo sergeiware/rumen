@@ -8,23 +8,23 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+from typing import TYPE_CHECKING, Protocol
 
 import numpy as np
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from rumen.db.engine import batched_write_mode
-from rumen.embeddings import cosine_similarity, decode_embedding
-from rumen.models import TopicEntity, topic_entity_not_fully_source_deleted
+from rumen.embeddings import cosine_similarity
 from rumen.ranking.interest_profile import InterestProfile
 
-DEFAULT_LAMBDA = 0.5  # MMR relevance-vs-diversity (design D-2)
-DEFAULT_EXPLORATION = 0.12  # 10–15% of slots reserved (design D-2)
+if TYPE_CHECKING:
+    from rumen.storage import CurationStore
 
-# Per-source-class time-decay half-lives in days (design D-2).
-FAST_HALF_LIFE = 3.0  # releases / launches
-MEDIUM_HALF_LIFE = 14.0  # papers / news
-SLOW_HALF_LIFE = 60.0  # essays / evergreen
+DEFAULT_LAMBDA = 0.5
+DEFAULT_EXPLORATION = 0.12
+
+FAST_HALF_LIFE = 3.0
+MEDIUM_HALF_LIFE = 14.0
+SLOW_HALF_LIFE = 60.0
 
 _CATEGORY_HALF_LIFE = {
     "tool": FAST_HALF_LIFE,
@@ -60,6 +60,14 @@ class RankedEntity:
     is_exploration: bool
 
 
+class RankingOperations(Protocol):
+    def ranking_inputs(
+        self, half_lives: dict[str, float], default_half_life_days: float
+    ) -> list[RankInput]: ...
+
+    def save_rankings(self, ranked: list[RankedEntity], *, commit_batch_size: int) -> None: ...
+
+
 def _time_decay(age_days: float, half_life_days: float) -> float:
     return float(0.5 ** (age_days / half_life_days))
 
@@ -78,7 +86,7 @@ def rank(
     Entities with no embedding are deterministically placed at the exploration tail
     (never dropped, never crash the ranker).
     """
-    scored: list[tuple[RankInput, float, float]] = []  # (input, relevance, effective_score)
+    scored: list[tuple[RankInput, float, float]] = []
     no_embedding: list[RankInput] = []
     for item in inputs:
         if item.embedding is None:
@@ -89,11 +97,6 @@ def rank(
         eff = rel * _time_decay(age_days, item.half_life_days)
         scored.append((item, rel, eff))
 
-    # MMR greedy re-selection over the time-decayed relevance. Vectorized: a running
-    # max-similarity-to-selected vector is updated with one matvec per pick, so the whole
-    # selection is O(n²·d) numpy instead of the O(n³) Python triple-loop that made ranking
-    # hang at corpus scale (~2400 entities). Semantics (greedy argmax, first-index tie-break)
-    # are identical to the naive form; the existing MMR tests pin that.
     selected: list[tuple[RankInput, float, float]] = []
     if scored:
         embeddings = np.array([s[0].embedding for s in scored], dtype=np.float64)
@@ -110,12 +113,10 @@ def rank(
             selected.append(scored[j])
             max_sim = np.maximum(max_sim, normed @ normed[j])
 
-    # No-embedding entities sink to the tail, deterministically ordered by id.
     ordered = selected + [(i, 0.0, 0.0) for i in sorted(no_embedding, key=lambda x: x.entity_id)]
     size = page_size if page_size is not None else len(ordered)
     page = ordered[:size]
 
-    # Reserve the last k slots of the page as exploration (lower-relevance / novel).
     k = min(len(page), max(1, int(exploration_fraction * size))) if page else 0
     explore_start = max(0, len(page) - k)
 
@@ -151,39 +152,46 @@ def rank_topic_entities(
     ``default_half_life_days`` is the fallback for unlisted categories. Score-writes commit
     every ``commit_batch_size`` rows (design D-14). Ranking is a pure recompute over the
     current entities, so an interrupted pass simply re-runs — the batched commits just bound
-    how much a re-run has to redo.
+    how much a re-run has to redo. The read transaction ends before the MMR compute, which can
+    run for minutes, because the database closes a connection idle in a transaction for 5 minutes.
     """
-    half_lives = {**_CATEGORY_HALF_LIFE, **(half_life_days or {})}
-    entities = list(
-        session.scalars(select(TopicEntity).where(topic_entity_not_fully_source_deleted()))
-    )
-    inputs = [
-        RankInput(
-            entity_id=e.id,
-            embedding=decode_embedding(e.embedding),
-            timestamp=e.earliest_seen,
-            half_life_days=half_lives.get(e.category or "", default_half_life_days),
-        )
-        for e in entities
-    ]
-    ranked = rank(
-        inputs,
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return rank_stored_topics(
+        SqlAlchemyCurationStore(session),
         profile,
         now=now,
         lambda_mmr=lambda_mmr,
         exploration_fraction=exploration_fraction,
+        half_life_days=half_life_days,
+        default_half_life_days=default_half_life_days,
         page_size=page_size,
+        commit_batch_size=commit_batch_size,
     )
-    by_id = {e.id: e for e in entities}
-    # expire_on_commit=False so batched score-writes don't expire the entity set into per-row
-    # re-fetches over the network (see db.engine.batched_write_mode).
-    with batched_write_mode(session):
-        for i, r in enumerate(ranked, start=1):
-            entity = by_id[r.entity_id]
-            entity.relevance_score = r.score
-            entity.rank_position = r.rank
-            entity.is_exploration = int(r.is_exploration)
-            if i % commit_batch_size == 0:
-                session.commit()
-        session.commit()
+
+
+def rank_stored_topics(
+    store: CurationStore,
+    profile: InterestProfile,
+    *,
+    now: datetime,
+    lambda_mmr: float = DEFAULT_LAMBDA,
+    exploration_fraction: float = DEFAULT_EXPLORATION,
+    half_life_days: dict[str, float] | None = None,
+    default_half_life_days: float = MEDIUM_HALF_LIFE,
+    page_size: int | None = None,
+    commit_batch_size: int = 500,
+) -> list[RankedEntity]:
+    half_lives = {**_CATEGORY_HALF_LIFE, **(half_life_days or {})}
+    with store.ranking() as operations:
+        inputs = operations.ranking_inputs(half_lives, default_half_life_days)
+        ranked = rank(
+            inputs,
+            profile,
+            now=now,
+            lambda_mmr=lambda_mmr,
+            exploration_fraction=exploration_fraction,
+            page_size=page_size,
+        )
+        operations.save_rankings(ranked, commit_batch_size=commit_batch_size)
     return ranked

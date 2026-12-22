@@ -33,7 +33,6 @@ def _strip_tracking(query: str) -> str:
 def _fold_amp_mobile(host: str, path: str) -> tuple[str, str]:
     host = host.removeprefix("m.")
     host = host.removeprefix("amp.")
-    # Drop an /amp/ segment or a trailing /amp.
     parts = [p for p in path.split("/") if p]
     parts = [p for p in parts if p.lower() != "amp"]
     path = "/" + "/".join(parts) if parts else "/"
@@ -55,27 +54,24 @@ def canonicalize_url(
     canonical_hint: CanonicalHint | None = None,
 ) -> str:
     """Return the canonical form of ``url`` (see module docstring for the funnel order)."""
-    # (iii) shortener/redirect resolution first — operate on the terminal URL.
     if resolve_redirect is not None:
         url = resolve_redirect(url)
-    # (iv) publisher-declared canonical is a strong hint, not a directive.
     if canonical_hint is not None:
         hinted = canonical_hint(url)
         if hinted:
             url = hinted
 
     parts = urlsplit(url)
-    scheme = "https"  # (i) force https
+    scheme = "https"
     host = parts.hostname or ""
     host = host.removeprefix("www.")
-    host, path = _fold_amp_mobile(host, parts.path)  # (v) AMP/mobile folding
+    host, path = _fold_amp_mobile(host, parts.path)
 
-    # Drop default ports (non-default ports are preserved).
     port = parts.port
     netloc = host
     if port is not None and str(port) != _DEFAULT_PORTS.get(parts.scheme or "https"):
         netloc = f"{host}:{port}"
 
     path = _normalize_path(path)
-    query = _strip_tracking(parts.query)  # (ii) tracking-param stripping
-    return urlunsplit((scheme, netloc, path, query, ""))  # fragment dropped
+    query = _strip_tracking(parts.query)
+    return urlunsplit((scheme, netloc, path, query, ""))

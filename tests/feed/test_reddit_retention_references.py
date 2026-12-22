@@ -137,7 +137,6 @@ def retention_graph(session):
     )
     session.add_all([entity_candidate, evidence_candidate, digest_candidate, sibling, clean])
     session.flush()
-    # Self references carry no text. They must be detached without deleting clean candidates.
     clean.superseded_by_candidate_id = entity_candidate.id
     clean.merge_target_candidate_id = entity_candidate.id
     rows = [
@@ -235,7 +234,6 @@ def retention_graph(session):
                 ),
             ]
         )
-    # Undo controls have no candidate FK, but still contain whole-family snapshots.
     rows.append(
         BacklogCandidateDisposition(
             frame_id="undo",
@@ -248,7 +246,6 @@ def retention_graph(session):
             rationale="undo",
         )
     )
-    # A different family's frame can include this candidate through a JSON snapshot.
     rows.append(
         BacklogCandidateDisposition(
             frame_id="cross-family",
@@ -339,7 +336,6 @@ def test_given_all_content_references_when_reddit_is_purged_then_copies_and_dang
     assert state.transcript_feed_item_id is None
     assert (state.transcript_status, state.transcript_attempts) == ("available", 2)
     assert list(session.scalars(select(YouTubeVideoState.id))) == [transcript_state_id]
-    # Check the whole stored graph, including free text and JSON undo snapshots.
     for table in Base.metadata.tables.values():
         assert _CANARY not in str(session.execute(select(table)).all()), table.name
         for fk in table.foreign_keys:

@@ -17,6 +17,7 @@ from datetime import UTC, date, datetime
 
 from sqlalchemy import JSON as _GenericJSON
 from sqlalchemy import (
+    CheckConstraint,
     ColumnElement,
     Date,
     DateTime,
@@ -28,7 +29,9 @@ from sqlalchemy import (
     Text,
     TypeDecorator,
     UniqueConstraint,
+    event,
     exists,
+    inspect,
     or_,
     select,
 )
@@ -36,6 +39,7 @@ from sqlalchemy import (
     text as sql_text,
 )
 from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.engine import Connection
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
 
 
@@ -64,7 +68,6 @@ class TZDateTime(TypeDecorator):
 
     def process_bind_param(self, value, _dialect):
         if value is not None:
-            # Normalize every stored value to UTC: naive → assume UTC; aware → convert.
             value = value.replace(tzinfo=UTC) if value.tzinfo is None else value.astimezone(UTC)
         return value
 
@@ -74,7 +77,6 @@ class TZDateTime(TypeDecorator):
         return value
 
 
-# TIMESTAMPTZ on Postgres; DATETIME on SQLite — always returns tz-aware UTC.
 TS = TZDateTime()
 
 
@@ -157,6 +159,58 @@ class FeedItem(Base):
     source_deleted_at: Mapped[datetime | None] = mapped_column(TS)
 
 
+class GraphObservation(Base):
+    __tablename__ = "graph_observations"
+    __table_args__ = (
+        Index("idx_graph_observations_pointer", "pointer_id", "retracted_at", "kind", "value"),
+        Index("idx_graph_observations_value", "kind", "value", "retracted_at", "pointer_id"),
+        Index(
+            "uq_graph_observations_active",
+            "pointer_id",
+            "kind",
+            "value",
+            "method",
+            unique=True,
+            sqlite_where=sql_text("retracted_at IS NULL"),
+            postgresql_where=sql_text("retracted_at IS NULL"),
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    pointer_id: Mapped[int] = mapped_column(ForeignKey("feed_items.id", ondelete="CASCADE"))
+    revision: Mapped[str] = mapped_column(Text)
+    kind: Mapped[str] = mapped_column(Text)
+    value: Mapped[str] = mapped_column(Text)
+    method: Mapped[str] = mapped_column(Text)
+    role: Mapped[str | None] = mapped_column(Text)
+    observed_at: Mapped[datetime] = mapped_column(TS)
+    retracted_at: Mapped[datetime | None] = mapped_column(TS)
+    retraction_reason: Mapped[str | None] = mapped_column(Text)
+
+
+@event.listens_for(FeedItem, "after_insert")
+@event.listens_for(FeedItem, "after_update")
+def _publish_graph_observations(mapper, connection: Connection, item: FeedItem) -> None:
+    from rumen.storage import reconcile_graph_observations
+
+    state = inspect(item)
+    if not state.has_identity or any(
+        state.attrs[name].history.has_changes()
+        for name in (
+            "source",
+            "source_id",
+            "status",
+            "source_deleted_at",
+            "url",
+            "author",
+            "content",
+            "link_metadata",
+            "source_revision_digest",
+        )
+    ):
+        reconcile_graph_observations(connection, item.id)
+
+
 def topic_entity_not_fully_source_deleted() -> ColumnElement[bool]:
     """True unless every ``FeedItem`` pointing at this ``TopicEntity`` is source-deleted.
 
@@ -188,8 +242,6 @@ class SkosConcept(Base):
     notation: Mapped[str | None] = mapped_column(Text)
     scheme: Mapped[str] = mapped_column(Text, nullable=False)
     scheme_version: Mapped[str | None] = mapped_column(Text)
-    # The opaque runtime id is derived from this URI; retain the donor URI too
-    # so imports remain auditable without reverse-engineering its hash.
     source_uri: Mapped[str | None] = mapped_column(Text)
     status: Mapped[str] = mapped_column(
         Text, default="active", server_default=sql_text("'active'"), nullable=False
@@ -244,6 +296,7 @@ class ItemConcept(Base):
         Index("idx_item_concepts_item", "item_table", "item_id"),
         Index("idx_item_concepts_facet", "facet", "concept_id"),
         Index("idx_item_concepts_concept", "concept_id"),
+        Index("idx_item_concepts_graph", "concept_id", "item_table", "facet", "item_id"),
     )
 
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
@@ -352,6 +405,32 @@ class DigestEntity(Base):
     digest_id: Mapped[int] = mapped_column(ForeignKey("digests.id"), nullable=False)
     topic_entity_id: Mapped[int] = mapped_column(ForeignKey("topic_entities.id"), nullable=False)
     rank: Mapped[int | None] = mapped_column(Integer)
+
+
+class DigestEdition(Base):
+    """Immutable email content with delivery state for one digest period."""
+
+    __tablename__ = "digest_editions"
+    __table_args__ = (
+        UniqueConstraint("period_start", "period_end", name="uq_digest_edition_period"),
+        CheckConstraint(
+            "status IN ('rendered', 'failed', 'sent', 'suppressed')",
+            name="ck_digest_edition_status",
+        ),
+    )
+
+    idempotency_key: Mapped[str] = mapped_column(Text, primary_key=True)
+    period_start: Mapped[datetime] = mapped_column(TS, nullable=False)
+    period_end: Mapped[datetime] = mapped_column(TS, nullable=False)
+    subject: Mapped[str] = mapped_column(Text, nullable=False)
+    html: Mapped[str] = mapped_column(Text, nullable=False)
+    text: Mapped[str] = mapped_column(Text, nullable=False)
+    content_sha256: Mapped[str] = mapped_column(Text, nullable=False)
+    status: Mapped[str] = mapped_column(Text, server_default="rendered", nullable=False)
+    attempts: Mapped[int] = mapped_column(Integer, server_default="0", nullable=False)
+    error: Mapped[str | None] = mapped_column(Text)
+    provider_message_id: Mapped[str | None] = mapped_column(Text)
+    sent_at: Mapped[datetime | None] = mapped_column(TS)
 
 
 class FeedKeyword(Base):
@@ -562,8 +641,6 @@ class DroppedItem(Base):
     rescued: Mapped[int] = mapped_column(Integer, default=0)
 
 
-# Backlog-mining draft queue.  These records deliberately live in Rumen's schema: a candidate is
-# review evidence, not an authoritative task-store object.
 class BacklogMiningRun(Base):
     __tablename__ = "backlog_mining_runs"
     __table_args__ = (Index("idx_backlog_mining_runs_status_started", "status", "started_at"),)
@@ -618,7 +695,6 @@ class BacklogCandidate(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True)
     topic_entity_id: Mapped[int | None] = mapped_column(ForeignKey("topic_entities.id"))
     digest_id: Mapped[int | None] = mapped_column(ForeignKey("digests.id"))
-    # Nullable forever: Phase-1 rows may have been created with no resolvable target.
     target_identity: Mapped[str | None] = mapped_column(Text)
     fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     source_snapshot: Mapped[dict] = mapped_column(_json(), nullable=False)

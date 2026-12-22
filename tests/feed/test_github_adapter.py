@@ -39,5 +39,4 @@ def test_fetch_new_when_since_at_latest_then_returns_empty() -> None:
 
 
 def test_source_name_is_repo_qualified() -> None:
-    # Per-repo identity (cursor + dedup namespace), not the bare type.
     assert _adapter().source_name() == "github_releases:example-user-1/example-sdk"

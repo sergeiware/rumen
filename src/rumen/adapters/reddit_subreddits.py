@@ -73,7 +73,7 @@ class PrawRedditGateway:
                 read_only=True,
                 requestor_kwargs={"timeout": self._settings.request_timeout_seconds},
             )
-        except Exception as exc:  # PRAW can include headers/configuration in its errors.
+        except Exception as exc:
             raise RedditFetchError("unable to construct Reddit OAuth client") from exc
         return self._reddit
 

@@ -119,8 +119,6 @@ def network(monkeypatch, wire_requests):
     monkeypatch.setattr(socket, "getaddrinfo", resolve)
     monkeypatch.setattr(socket, "socket", FakeSocket)
     monkeypatch.setattr(ssl.SSLContext, "wrap_socket", wrap)
-    # The production transport must bypass proxy routing. Keep the fixture offline
-    # even if the test runner has proxy environment settings.
     monkeypatch.setattr("urllib.request.getproxies", lambda: {})
     return routes, connections, requests, tls, lookups, answers, rebinding
 
@@ -159,9 +157,7 @@ def test_given_unsafe_publisher_url_when_syncing_then_never_connects_or_stores_t
             b"",
         )
     routes[("publisher.example", "/feed")] = (200, {}, feed)
-    # If an enclosure is fetched, a downstream ASR success must not hide it.
     monkeypatch.setattr("rumen.podcasts.sync.transcribe", lambda *_: pytest.fail("ASR ran"))
-    # Transcript rejection should not fall back to the valid enclosure in this case.
     if resource == "transcript":
         routes[("publisher.example", "/audio-one.mp3")] = (403, {}, b"")
     result = _sync(tmp_path)
@@ -233,8 +229,6 @@ def test_given_rebinding_dns_when_fetching_then_pins_public_ip_and_verifies_host
         assert len(result) == 1
         assert lookups["publisher.example"] == 1
     else:
-        # A new request may re-resolve the feed hostname. Use an independent
-        # transcript hostname so the probe changes DNS within a single request.
         routes[("publisher.example", "/feed")] = (
             200,
             {},
@@ -441,7 +435,6 @@ def test_given_service_error_when_returned_then_status_and_body_remain_readable(
 
     routes, *_ = network
     routes[("www.googleapis.com", "/youtube/v3/videos?")] = (429, {"Retry-After": "10"}, b"{}")
-    # An empty query is normalized to the path without the question mark.
     routes[("www.googleapis.com", "/youtube/v3/videos")] = (429, {"Retry-After": "10"}, b"{}")
     status, headers, body = _default_transport("videos", {})
     assert status == 429

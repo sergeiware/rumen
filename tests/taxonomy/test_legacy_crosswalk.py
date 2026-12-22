@@ -30,7 +30,6 @@ def test_documented_synonyms_and_junk_labels_resolve_to_reviewed_concepts() -> N
 def test_legacy_crosswalk_migration_backfills_mapped_rows_and_keeps_unknown_rows(
     migrated_engine,
 ) -> None:
-    # Seed at the pre-T-14 revision so this exercises migration data work, not only DDL.
     with migrated_engine.begin() as connection:
         command.downgrade(migrate._config(connection), "0007")
     with migrated_engine.begin() as connection:
@@ -89,7 +88,6 @@ def test_legacy_crosswalk_migration_backfills_mapped_rows_and_keeps_unknown_rows
         )
         assert "legacy_category_crosswalk" not in inspect(connection).get_table_names()
 
-    # A rerun after partial work must leave rows with topic assignments untouched.
     with migrated_engine.begin() as connection:
         connection.execute(
             text("UPDATE feed_items SET category = 'already-backfilled' WHERE source_id = 'econ'")
@@ -111,8 +109,6 @@ def test_legacy_crosswalk_migration_backfills_mapped_rows_and_keeps_unknown_rows
             == 1
         )
 
-    # ``downgrade -1`` leaves the non-destructive data backfill in place; upgrading
-    # again must therefore recognize existing topic assignments and leave them unique.
     with migrated_engine.begin() as connection:
         command.downgrade(migrate._config(connection), "0007")
     with pytest.warns(UserWarning, match="mystery-label"), migrated_engine.connect() as connection:

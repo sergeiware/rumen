@@ -153,7 +153,6 @@ def test_given_allowed_feed_without_publisher_text_when_syncing_then_runs_local_
 def test_given_import_purge_when_last_event_removed_then_reports_orphan_and_cascades(
     tmp_path: Path,
 ) -> None:
-    # Build a ready cache through the same fixture-backed sync path.
     manifest = {
         "cache_path": str(tmp_path / "cache.db"),
         "exports": [str(_HISTORY)],

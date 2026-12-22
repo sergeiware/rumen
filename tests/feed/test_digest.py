@@ -84,7 +84,7 @@ def _good_response() -> str:
         {
             "active_tool_updates": [
                 {"title": "Tool A", "action": "run update", "summary": "s"},
-                {"title": "Tool B no action", "summary": "s"},  # no action → horizon
+                {"title": "Tool B no action", "summary": "s"},
             ],
             "immediate_techniques": [{"title": "Tech", "action": "try it", "summary": "s"}],
             "horizon_developments": [],
@@ -162,13 +162,12 @@ def test_entity_can_appear_in_multiple_period_digests(session) -> None:
     )
     memberships = session.query(DigestEntity).filter_by(topic_entity_id=e.id).all()
     assert len(memberships) == 2
-    assert len({m.digest_id for m in memberships}) == 2  # distinct digests
+    assert len({m.digest_id for m in memberships}) == 2
 
 
 def test_unparseable_output_writes_no_partial_digest(session) -> None:
     e = _entity(session, "A")
     session.commit()
-    # A prior good digest is the latest.
     synthesize_digest(
         session,
         llm_command=_StubLlm(_good_response()),
@@ -187,7 +186,7 @@ def test_unparseable_output_writes_no_partial_digest(session) -> None:
             period_end=_END + timedelta(days=7),
         )
     session.rollback()
-    assert session.query(Digest).count() == 1  # no partial row; prior stays latest
+    assert session.query(Digest).count() == 1
 
 
 def test_given_an_entity_with_a_real_title_constituent_when_digest_synthesizes_then_display_title_is_the_canonical_title(

@@ -1,0 +1,32 @@
+{% if error %}
+<p>{{ error }}</p>
+{% else %}
+<div id="backlog-review-error" role="alert" hx-swap-oob="innerHTML"></div>
+{% if recorded %}
+<p>Disposition recorded. <a href="{{ url_for('backlog_detail', identifier=candidate_id).path }}">Refresh candidate history</a>.</p>
+{% if promotion %}<p>Task filing {{ promotion.state }}.</p>{% endif %}
+{% else %}
+<h3>Confirm review for candidate {{ candidate_id }}</h3>
+<dl>
+  <dt>Disposition</dt><dd>{{ choices.action.replace('_', ' ') | capitalize }}</dd>
+  <dt>Actor</dt><dd>web</dd>
+  <dt>Rationale</dt><dd>{{ choices.rationale }}</dd>
+</dl>
+{% if draft %}
+<p>Create an unassigned P{{ priority }} task in {{ task_store }} with label {{ label }}.
+{% if choices.existing_task %}Relate it to {{ choices.existing_task }}.{% endif %}</p>
+<h4>{{ draft.title }}</h4>
+<pre>{{ draft.body }}</pre>
+{% else %}
+<p>No task write.</p>
+{% endif %}
+<form method="post" hx-post="{{ url_for('backlog_review', identifier=candidate_id, step='confirm').path }}"
+      hx-target="#backlog-review-result">
+  {% for name, value in choices.items() %}
+  <input type="hidden" name="{{ name }}" value="{{ value }}">
+  {% endfor %}
+  <input type="hidden" name="confirmation" value="{{ confirmation }}">
+  <button type="submit">Confirm review</button>
+</form>
+{% endif %}
+{% endif %}

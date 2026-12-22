@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.embeddings import EmbeddingProvider, cosine_similarity, get_default_provider
-from rumen.models import SkosConcept
+
+if TYPE_CHECKING:
+    from rumen.classifier.cascade import ClassificationConcept
+    from rumen.storage import CurationStore
 
 
 @dataclass(frozen=True)
@@ -35,6 +38,21 @@ def cluster_concepts(
     provider: EmbeddingProvider | None = None,
     similarity_threshold: float = 0.92,
 ) -> tuple[list[ConceptCluster], list[SimilarConceptPair]]:
+    from rumen.storage import SqlAlchemyCurationStore
+
+    return cluster_taxonomy(
+        SqlAlchemyCurationStore(session),
+        provider=provider,
+        similarity_threshold=similarity_threshold,
+    )
+
+
+def cluster_taxonomy(
+    store: CurationStore,
+    *,
+    provider: EmbeddingProvider | None = None,
+    similarity_threshold: float = 0.92,
+) -> tuple[list[ConceptCluster], list[SimilarConceptPair]]:
     """Cluster active concepts within facets and return the duplicate-strength pairs.
 
     A threshold graph (rather than a fixed-k clustering algorithm) keeps the audit
@@ -42,12 +60,8 @@ def cluster_concepts(
     provider actually reports a sufficiently high cosine similarity.
     """
     active_provider = provider or get_default_provider()
-    concepts = session.scalars(
-        select(SkosConcept)
-        .where(SkosConcept.status == "active")
-        .order_by(SkosConcept.facet, SkosConcept.id)
-    ).all()
-    by_facet: dict[str, list[SkosConcept]] = {}
+    concepts = store.taxonomy_concepts_for_clustering()
+    by_facet: dict[str, list[ClassificationConcept]] = {}
     for concept in concepts:
         by_facet.setdefault(concept.facet, []).append(concept)
 

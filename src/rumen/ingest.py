@@ -9,11 +9,10 @@ next run retries from the last good cursor and a scheduler retry never double-in
 
 from __future__ import annotations
 
-from copy import deepcopy
+import urllib.error
 from datetime import UTC, datetime
 from math import isfinite
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from rumen.adapters.base import (
@@ -24,11 +23,39 @@ from rumen.adapters.base import (
     StatefulFetchError,
     StatefulSourceAdapter,
 )
-from rumen.models import FeedItem, FeedRun
+from rumen.models import FeedRun
+from rumen.storage import IngestOperations, IngestRun, SqlAlchemyCurationStore
+
+FAILURE_CLASS_TRANSIENT = "transient"
+FAILURE_CLASS_CREDENTIAL = "credential"
 
 
 def _utcnow() -> datetime:
     return datetime.now(UTC)
+
+
+def classify_failure(exc: BaseException) -> str | None:
+    """Name a failure's class from its cause chain, or ``None`` when it is not recognised.
+
+    ``credential``: the source answered HTTP 401 or 403, so a retry cannot succeed until
+    the credential is replaced. ``transient``: a timeout, a refused or dropped connection,
+    an unreachable host, or an HTTP 429 or 5xx, which a later delivery can clear. Anything
+    else (a missing file, a malformed response, a bug) is permanent and stays unclassified.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, urllib.error.HTTPError):
+            if current.code in (401, 403):
+                return FAILURE_CLASS_CREDENTIAL
+            if current.code == 429 or current.code >= 500:
+                return FAILURE_CLASS_TRANSIENT
+            return None
+        if isinstance(current, (urllib.error.URLError, TimeoutError, ConnectionError)):
+            return FAILURE_CLASS_TRANSIENT
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def last_high_water_mark(session: Session, source: str) -> datetime | None:
@@ -42,18 +69,7 @@ def last_high_water_mark(session: Session, source: str) -> datetime | None:
 
 def last_completed_context(session: Session, source: str) -> tuple[datetime | None, dict | None]:
     """Return the latest completed high-water mark and copied opaque source state."""
-    row = session.execute(
-        select(FeedRun.high_water_mark, FeedRun.source_state)
-        .where(FeedRun.source == source, FeedRun.status == "completed")
-        .order_by(FeedRun.started_at.desc())
-        .limit(1)
-    ).one_or_none()
-    if row is None:
-        return None, None
-    hwm, state = row
-    return datetime.fromisoformat(hwm) if hwm else None, deepcopy(
-        state
-    ) if state is not None else None
+    return SqlAlchemyCurationStore(session).last_completed_context(source)
 
 
 def _is_bounded_json(value: object, *, depth: int = 0) -> bool:
@@ -87,6 +103,10 @@ def _validate_fetch_result(result: object) -> FetchResult:
         raise TypeError("stateful adapter FetchResult.next_state must be a bounded JSON object")
     if not isinstance(result.diagnostics, dict) or not _is_bounded_json(result.diagnostics):
         raise TypeError("stateful adapter FetchResult.diagnostics must be a bounded JSON object")
+    if result.high_water_mark is not None and not isinstance(result.high_water_mark, datetime):
+        raise TypeError("stateful adapter FetchResult.high_water_mark must be a datetime")
+    if not isinstance(result.preserve_high_water_mark, bool):
+        raise TypeError("stateful adapter FetchResult.preserve_high_water_mark must be a bool")
     return result
 
 
@@ -97,97 +117,70 @@ def run_ingestion(
     since: datetime | None = None,
     commit_batch_size: int = 500,
 ) -> FeedRun:
-    """Fetch + persist new items for one adapter, recording a ``feed_runs`` row.
+    """Compatibility entry point that returns the caller's ORM run row."""
+    store = SqlAlchemyCurationStore(session)
+    if isinstance(adapter, ChangeSourceAdapter):
+        ingest_changes(store, adapter, since=since, commit_batch_size=commit_batch_size)
+    else:
+        ingest_source(store, adapter, since=since, commit_batch_size=commit_batch_size)
+    return store.legacy_ingest_run()
 
-    ``since`` defaults to the last completed run's high-water mark. Returns the run row
-    (``status`` ``completed`` or ``failed``); adapter exceptions are captured, not raised,
-    so one failing source never blocks the others.
 
-    Inserts commit every ``commit_batch_size`` items (design D-14) so a large source
-    doesn't lose all its work if interrupted mid-fetch. The ``(source,
-    source_id)`` dedup makes a re-run skip already-persisted rows, and the high-water mark is
-    only advanced on the final completion commit, so a partial run never regresses the cursor.
-    """
+def ingest_source(
+    store: IngestOperations,
+    adapter: SourceAdapter,
+    *,
+    since: datetime | None = None,
+    commit_batch_size: int = 500,
+) -> IngestRun:
+    """Fetch an append source and publish its cursor only after all batches succeed."""
     source = adapter.source_name()
     previous_state: dict | None = None
     if since is None:
-        since, previous_state = last_completed_context(session, source)
+        since, previous_state = store.last_completed_context(source)
 
-    run = FeedRun(source=source, started_at=_utcnow(), status="running")
-    session.add(run)
-    session.flush()
-
-    stateful = isinstance(adapter, StatefulSourceAdapter)
+    run = store.start_ingest_run(source, _utcnow())
     try:
-        if isinstance(adapter, ChangeSourceAdapter):
-            return _run_changes(session, adapter, run, since, commit_batch_size)
-        if stateful:
+        if isinstance(adapter, StatefulSourceAdapter):
             result = _validate_fetch_result(adapter.fetch_new_with_state(since, previous_state))
             items = result.items
         else:
-            items = adapter.fetch_new(since)  # type: ignore[union-attr]
+            items = adapter.fetch_new(since)
             result = None
     except StatefulFetchError as exc:
         run.status = "failed"
         run.error_message = str(exc)
         run.diagnostics = exc.diagnostics if _is_bounded_json(exc.diagnostics) else None
         run.completed_at = _utcnow()
-        run.high_water_mark = None
-        session.commit()
+        store.finish_ingest_run(run, write_diagnostics=True)
         return run
     except Exception as exc:  # noqa: BLE001 — isolate adapter failures per Risk #1
         run.status = "failed"
         run.error_message = str(exc)
+        failure_class = classify_failure(exc)
+        if failure_class is not None:
+            run.diagnostics = {"failure_class": failure_class}
         run.completed_at = _utcnow()
-        run.high_water_mark = None  # never advance on failure
-        session.commit()
+        store.finish_ingest_run(run)
         return run
 
-    max_published = since
-    inserted = 0
-    for item in items:
-        if max_published is None or item.published_at > max_published:
-            max_published = item.published_at
-        exists = session.scalars(
-            select(FeedItem.id).where(
-                FeedItem.source == source, FeedItem.source_id == item.source_id
-            )
-        ).first()
-        if exists:
-            continue
-        session.add(
-            FeedItem(
-                source=source,
-                source_id=item.source_id,
-                url=item.url,
-                canonical_url=None,
-                title=item.title,
-                content=item.content,
-                author=item.author,
-                published_at=item.published_at,
-                category=item.category,
-                categories=item.categories,
-                domains=item.domains,
-                link_metadata=item.metadata or None,
-            )
+    cursor = since
+    offset = inserted = 0
+    while offset < len(items):
+        batch = store.append_ingest_batch(
+            source, items, offset=offset, cursor=cursor, batch_size=commit_batch_size
         )
-        inserted += 1
-        # Persist in batches so a long source's progress survives interruption. The run row
-        # stays ``running`` (high_water_mark unset) until completion, so this only commits
-        # deduped feed_items — never a premature cursor advance.
-        if inserted % commit_batch_size == 0:
-            session.commit()
+        offset, cursor = batch.next_offset, batch.cursor
+        inserted += batch.inserted
 
+    if result is not None and result.high_water_mark is not None:
+        cursor = result.high_water_mark
+    elif result is not None and result.preserve_high_water_mark:
+        cursor = since
     run.items_fetched = len(items)
     run.items_passed_filter = inserted
-    # Safe before downstream stages: the unique (source, source_id) constraint makes
-    # retries idempotent even when classification/grouping/ranking subsequently fails.
-    run.high_water_mark = max_published.isoformat() if max_published else None
+    run.high_water_mark = cursor.isoformat() if cursor else None
     run.completed_at = _utcnow()
-    # A tripped staleness guard is a FAILED run, not a completed one carrying a note.
-    # The previous design recorded status="completed" with the diagnostic in error_message,
-    # which made a month of zero ingestion indistinguishable from healthy runs in every query
-    # that filters on status — bookmarks silently ingested nothing from 2026-07-06 to 08-02.
     warning = getattr(adapter, "last_staleness_warning", None)
     if warning:
         run.status = "failed"
@@ -197,29 +190,44 @@ def run_ingestion(
         if result is not None:
             run.source_state = result.next_state
             run.diagnostics = result.diagnostics
-    session.commit()
+    store.finish_ingest_run(run)
     return run
 
 
-def _set_item_projection(row: FeedItem, item: RawItem) -> None:
-    """Update mutable source fields without replacing the pointer/audit row."""
-    row.url, row.title, row.content, row.author = item.url, item.title, item.content, item.author
-    row.published_at = item.published_at
-    row.category, row.categories, row.domains = item.category, item.categories, item.domains
-    row.link_metadata = item.metadata or None
-    row.embedding = None
-    row.classification_confidence = None
-    row.classification_method = None
-    row.facets_classified_at = None
+def ingest_changes(
+    store: IngestOperations,
+    adapter: ChangeSourceAdapter,
+    *,
+    since: datetime | None = None,
+    commit_batch_size: int = 500,
+) -> IngestRun:
+    source = adapter.source_name()
+    if since is None:
+        since, _ = store.last_completed_context(source)
+    run = store.start_ingest_run(source, _utcnow())
+    try:
+        return _run_changes(store, source, adapter, run, since, commit_batch_size)
+    except StatefulFetchError as exc:
+        run.error_message = str(exc)
+        run.diagnostics = exc.diagnostics if _is_bounded_json(exc.diagnostics) else None
+    except Exception as exc:  # noqa: BLE001 — isolate adapter failures per Risk #1
+        run.error_message = str(exc)
+        failure_class = classify_failure(exc)
+        if failure_class is not None:
+            run.diagnostics = {"failure_class": failure_class}
+    run.status, run.completed_at, run.high_water_mark = "failed", _utcnow(), None
+    store.finish_ingest_run(run, write_diagnostics=True)
+    return run
 
 
 def _run_changes(
-    session: Session,
+    store: IngestOperations,
+    source: str,
     adapter: ChangeSourceAdapter,
-    run: FeedRun,
+    run: IngestRun,
     since: datetime | None,
     commit_batch_size: int,
-) -> FeedRun:
+) -> IngestRun:
     """Apply an ordered mutable-source log; publish its cursor only at completion."""
     try:
         changes = adapter.fetch_changes(since)
@@ -227,65 +235,16 @@ def _run_changes(
             raise ValueError("change adapter returned non-monotonic changes")
         if since is not None and any(change.occurred_at <= since for change in changes):
             raise ValueError("change adapter returned a change at or before the cursor")
-        applied, cursor = 0, since
-        for change in changes:
-            row = session.scalars(
-                select(FeedItem).where(
-                    FeedItem.source == adapter.source_name(), FeedItem.source_id == change.source_id
-                )
-            ).first()
-            if change.operation == "tombstone":
-                if row is not None:
-                    row.source_deleted_at = change.occurred_at
-                    row.source_last_seen_at = change.occurred_at
-                    row.source_revision_digest = change.revision_digest
-                    row.status = "deleted"
-            elif row is None:
-                item = change.item
-                assert item is not None
-                session.add(
-                    FeedItem(
-                        source=adapter.source_name(),
-                        source_id=change.source_id,
-                        url=item.url,
-                        canonical_url=None,
-                        title=item.title,
-                        content=item.content,
-                        author=item.author,
-                        published_at=item.published_at,
-                        category=item.category,
-                        categories=item.categories,
-                        domains=item.domains,
-                        link_metadata=item.metadata or None,
-                        source_revision_digest=change.revision_digest,
-                        source_last_seen_at=change.occurred_at,
-                    )
-                )
-                applied += 1
-            else:
-                row.source_last_seen_at = change.occurred_at
-                if row.source_revision_digest != change.revision_digest:
-                    assert change.item is not None
-                    _set_item_projection(row, change.item)
-                    row.source_revision_digest = change.revision_digest
-                    applied += 1
-                row.source_deleted_at = None
-                row.status = "active"
-            if row is not None and row.topic_entity_id is not None:
-                # Re-project only the affected entity; deleted rows are excluded by recompute.
-                from rumen.grouping.merge import recompute_entity
-                from rumen.models import TopicEntity
-
-                entity = session.get(TopicEntity, row.topic_entity_id)
-                if entity is not None:
-                    recompute_entity(session, entity)
-            cursor = change.occurred_at
-            if applied and applied % commit_batch_size == 0:
-                session.commit()
+        offset = applied = 0
+        while offset < len(changes):
+            offset, applied = store.apply_source_changes(
+                source, changes, offset=offset, applied=applied, batch_size=commit_batch_size
+            )
+        cursor = changes[-1].occurred_at if changes else since
         run.items_fetched, run.items_passed_filter = len(changes), applied
         run.high_water_mark = cursor.isoformat() if cursor else None
         run.completed_at, run.status = _utcnow(), "completed"
-        session.commit()
+        store.finish_ingest_run(run)
     except Exception as exc:  # noqa: BLE001
         run.status, run.error_message, run.completed_at, run.high_water_mark = (
             "failed",
@@ -293,5 +252,5 @@ def _run_changes(
             _utcnow(),
             None,
         )
-        session.commit()
+        store.finish_ingest_run(run)
     return run

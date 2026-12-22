@@ -3,10 +3,28 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Protocol, runtime_checkable
+
+
+def selected_store_environment() -> dict[str, str]:
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if key
+        not in {
+            "BEADS_DB",
+            "BEADS_DIR",
+            "BEADS_DATABASE",
+            "GIT_DIR",
+            "GIT_WORK_TREE",
+            "GIT_COMMON_DIR",
+        }
+    }
 
 
 @dataclass(frozen=True)
@@ -55,16 +73,24 @@ class BeadsTaskStoreReader:
     partial inventory to mining.
     """
 
-    def __init__(self, task_store: str, executable: str = "bd") -> None:
+    def __init__(
+        self, task_store: str, executable: str = "bd", *, directory: Path | None = None
+    ) -> None:
         self.task_store = task_store
         self.executable = executable
+        self.directory = directory
 
     def _run_list(self, status: str) -> list[dict[str, object]]:
+        command = [self.executable]
+        if self.directory is not None:
+            command.extend(["-C", str(self.directory)])
         completed = subprocess.run(
-            [self.executable, "list", "--status", status, "--json", "--limit", "0"],
+            [*command, "list", "--status", status, "--json", "--limit", "0"],
             check=True,
             capture_output=True,
             text=True,
+            cwd=self.directory,
+            env=selected_store_environment() if self.directory is not None else None,
         )
         payload = json.loads(completed.stdout)
         if not isinstance(payload, list) or not all(isinstance(row, dict) for row in payload):
@@ -72,6 +98,8 @@ class BeadsTaskStoreReader:
         return payload
 
     def list_inventory(self) -> TaskInventory:
+        if self.directory is not None and not (self.directory / ".beads").is_dir():
+            return TaskInventory.unavailable("selected directory has no Beads store")
         try:
             rows = [
                 row

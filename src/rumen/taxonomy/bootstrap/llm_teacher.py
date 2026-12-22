@@ -11,10 +11,13 @@ import json
 import logging
 import subprocess
 from collections.abc import Iterable, Sequence
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from rumen.classifier.cascade import ClassificationConcept, ClassificationItem
 from rumen.llm import LlmCommand, LlmUnavailable, parse_json_response
 from rumen.models import FeedItem, ItemConcept, TopicEntity
 from rumen.taxonomy.legacy_crosswalk import TOPIC_CONCEPTS, TopicConcept
@@ -34,9 +37,12 @@ Item content: {content}
 """
 
 
-def build_prompt(item: FeedItem | TopicEntity, concepts: Sequence[TopicConcept]) -> str:
+def build_prompt(
+    item: FeedItem | TopicEntity | ClassificationItem,
+    concepts: Sequence[TopicConcept | ClassificationConcept],
+) -> str:
     """Build the constrained topic-teacher prompt for one persisted item."""
-    if isinstance(item, FeedItem):
+    if isinstance(item, (FeedItem, ClassificationItem)):
         source = item.source
         title = item.title
         content = item.content or ""
@@ -50,11 +56,11 @@ def build_prompt(item: FeedItem | TopicEntity, concepts: Sequence[TopicConcept])
     )
 
 
-def item_target(item: FeedItem | TopicEntity) -> tuple[str, int]:
+def item_target(item: FeedItem | TopicEntity | ClassificationItem) -> tuple[str, int]:
     """Return the polymorphic ``item_concepts`` target for a persisted model instance."""
     if item.id is None:
         raise ValueError("bootstrap labels require a persisted item")
-    if isinstance(item, FeedItem):
+    if isinstance(item, (FeedItem, ClassificationItem)):
         return "feed_items", item.id
     if isinstance(item, TopicEntity):
         return "topic_entities", item.id
@@ -70,13 +76,29 @@ def write_bootstrap_label(
     confidence: float,
     method: str,
 ) -> ItemConcept | None:
-    """Write or refresh one bootstrap candidate without replacing a gold assignment.
+    from rumen.storage import SqlAlchemyCurationStore
 
-    ``item_concepts`` intentionally has one row per item/concept rather than a parallel
-    candidate table.  Bootstrap provenance is therefore encoded in ``method``.  A pre-existing
-    non-bootstrap row is retained as the authoritative human/gold label.
-    """
     item_table, item_id = item_target(item)
+    return SqlAlchemyCurationStore(session).legacy_write_bootstrap_label(
+        item_table,
+        item_id,
+        concept_id=concept_id,
+        facet=facet,
+        confidence=confidence,
+        method=method,
+    )
+
+
+def _write_bootstrap_label(
+    session: Session,
+    item_table: str,
+    item_id: int,
+    *,
+    concept_id: int,
+    facet: str,
+    confidence: float,
+    method: str,
+) -> ItemConcept | None:
     human_assignment = session.scalar(
         select(ItemConcept.id)
         .where(
@@ -180,3 +202,68 @@ def run_teacher_pass(
         if assignment is not None:
             assignments.append(assignment)
     return assignments
+
+
+def write_teacher_labels(
+    items: Iterable[FeedItem | ClassificationItem],
+    llm_command: LlmCommand,
+    out_path: str | Path,
+    *,
+    concepts: Sequence[TopicConcept | ClassificationConcept] = TOPIC_CONCEPTS,
+    facet: str = "topic",
+    workers: int = 4,
+) -> int:
+    """Append one JSONL teacher label per item to ``out_path``; return the number written.
+
+    ``item_concepts`` is unique on item and concept, so a teacher label that agrees with an
+    existing label cannot be stored there. The file is resumable: items already in it are skipped,
+    and an unavailable or invalid teacher response leaves that item for a later run.
+    """
+    path = Path(out_path)
+    done: set[tuple[str, int]] = set()
+    if path.exists():
+        for line in path.read_text().splitlines():
+            if line.strip():
+                row = json.loads(line)
+                done.add((row["item_table"], int(row["item_id"])))
+    valid_ids = {concept.id for concept in concepts}
+    pending = [
+        (item_target(item), build_prompt(item, concepts))
+        for item in items
+        if item_target(item) not in done
+    ]
+
+    def ask(entry: tuple[tuple[str, int], str]) -> dict | None:
+        (item_table, item_id), prompt = entry
+        try:
+            parsed = parse_json_response(llm_command.run(prompt))
+            concept_id = int(parsed["concept_id"])
+            confidence = max(0.0, min(1.0, float(parsed.get("confidence", 0.5))))
+        except (
+            subprocess.SubprocessError,
+            OSError,
+            LlmUnavailable,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            return None
+        if concept_id not in valid_ids:
+            return None
+        return {
+            "item_table": item_table,
+            "item_id": item_id,
+            "facet": facet,
+            "concept_id": concept_id,
+            "confidence": confidence,
+            "method": LLM_TEACHER_METHOD,
+        }
+
+    written = 0
+    with ThreadPoolExecutor(workers) as pool, path.open("a") as out:
+        for row in pool.map(ask, pending):
+            if row is not None:
+                out.write(json.dumps(row) + "\n")
+                out.flush()
+                written += 1
+    return written

@@ -14,16 +14,9 @@ from rumen.db.engine import db_schema, db_url, get_engine
 
 config = context.config
 
-# Keep the version table in the configured schema so independent applications
-# can share a Postgres instance without sharing migration state. Pin the schema
-# explicitly rather than relying on search_path. On SQLite db_schema() is None,
-# which selects Alembic's default behavior.
-
 if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
-# Target metadata for autogenerate. Imported lazily/guarded so this env module
-# loads even before models.py exists (T-01 lands before T-02).
 try:
     from rumen.models import Base
 
@@ -47,7 +40,6 @@ def run_migrations_offline() -> None:
 
 
 def run_migrations_online() -> None:
-    # Support an injected connection (from tests / programmatic migrate).
     injected = config.attributes.get("connection")
     if injected is not None:
         context.configure(
@@ -60,8 +52,6 @@ def run_migrations_online() -> None:
             context.run_migrations()
         return
 
-    # Reuse the runtime engine factory so the SQLite parent dir is created and
-    # the FK pragma is applied, exactly as at runtime.
     engine = get_engine()
     with engine.connect() as connection:
         context.configure(

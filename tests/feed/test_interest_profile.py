@@ -38,7 +38,6 @@ def _bookmark(source_id: str, vector: np.ndarray | None) -> FeedItem:
 def test_seed_from_is_normalized_mean() -> None:
     profile = InterestProfile.seed_from([_unit(0), _unit(1)])
     assert np.isclose(np.linalg.norm(profile.centroid), 1.0)
-    # mean of e0,e1 points equally at both.
     assert np.isclose(
         cosine_similarity(profile.centroid, _unit(0)), cosine_similarity(profile.centroid, _unit(1))
     )

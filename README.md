@@ -1,60 +1,172 @@
 # rumen
 
-![CI](https://github.com/sergeiwallace/rumen/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/python-3.11+-blue)
 
-Self-contained knowledge-curation and backlog-mining engine. Turn content feeds
-into ranked digests, then use that evidence to draft and curate enhancement work
-for your repositories. Explicit reviewer approval can promote proposals into
-[Beads](https://github.com/steveyegge/beads) tasks.
-
-rumen provides the knowledge-to-backlog layer of a self-improving repository
-workflow. It owns its SQLAlchemy storage and runs with SQLite or Postgres;
-implementation, testing and code review remain with your development workflow.
+Rumen collects saved items and feeds, classifies and deduplicates them, and ranks
+them into digests. Browse the results in the web dashboard, query them from the
+CLI, or enable the read-only Sources API for REST and MCP clients. Optional backlog
+mining turns source evidence into proposals. Reviewers can explicitly promote
+approved work into [Beads](https://github.com/steveyegge/beads) tasks. Rumen owns
+its SQLAlchemy storage and runs with SQLite or Postgres.
 
 ## Contents
 
-- [What it does](#what-it-does)
-- [From digests to enhancement tasks](#from-digests-to-enhancement-tasks)
-- [Roadmap](#roadmap)
-- [Prerequisites](#prerequisites)
-- [Installation](#installation)
-- [Quick start: SQLite](#quick-start-sqlite)
-- [Configuration, databases, and adapters](#configuration-databases-and-adapters)
-- [Adapters](#adapters)
-- [CLI](#cli)
-- [Project layout](#project-layout)
-- [Tests](#tests)
-- [Configuration reference](docs/configuration.md)
-- [Environment reference](docs/environment.md)
-- [Extending rumen](docs/extending.md)
-- [Data model](docs/data-model.md)
-- [Limitations](#limitations)
-- [Security](#security)
-- [Contributing](#contributing)
-- [Provenance](#provenance)
-- [License](#license)
+- [What it does](#what-it-does), [component map](#component-map),
+  [sources API and MCP search](#sources-api-and-mcp-search),
+  [scheduled bookmarks pull](#scheduled-bookmarks-pull)
+- [Backlog mining](#from-digests-to-enhancement-tasks), [roadmap](#roadmap)
+- [Prerequisites](#prerequisites), [installation](#installation),
+  [SQLite quick start](#quick-start-sqlite), [web interface](#web-interface), [CLI](#cli)
+- [Configuration](#configuration-databases-and-adapters), [adapters](#adapters),
+  [configuration reference](docs/configuration.md),
+  [environment reference](docs/environment.md)
+- [Project layout](#project-layout), [data model](docs/data-model.md),
+  [extending Rumen](docs/extending.md), [tests](#tests)
+- [Limitations](#limitations), [security](#security), [contributing](#contributing),
+  [provenance](#provenance), [license](#license)
 
 ## What it does
 
-rumen processes configured sources through one pipeline:
+`rumen run` ingests through ranking. Add `--digest` to generate a digest in the
+same run, or use `rumen digest` separately. Every source is opt-in.
 
-1. ingest content from source adapters;
-2. classify it and apply keyword tags;
-3. group items by stable identity and near-duplicate relationships;
-4. rank the resulting topic entities;
-5. produce periodic digests; and
-6. optionally mine that knowledge for evidence-backed enhancement proposals,
-   curate them against the existing backlog, and promote explicitly approved work.
+```mermaid
+flowchart TD
+    ingest["Ingest: normalize and store source items"]
+    classify["Classify: rules, fitted facets, optional LLM"]
+    keywords["Keyword-tag: inclusion and suppression"]
+    group["Group: stable identity, then near duplicates"]
+    rank["Rank: interests, recency and diversity"]
+    digest["Digest: select ranked topics for the period"]
+    dropped[("Drop audit")]
+    ingest --> classify --> keywords --> group --> rank
+    rank -->|"Separate or requested job"| digest
+    classify -->|"Out of scope"| dropped
+    keywords -->|"Excluded or suppressed"| dropped
+```
 
-The engine includes adapters and configuration templates for browser bookmarks,
-GitHub, Hacker News, Hugging Face Daily Papers, npm, Reddit, RSS/Atom, YouTube,
-and local cache-based sources. Sources are opt-in: the shipped example config has
-none enabled.
+Ingestion records progress per source. A failed fetch leaves the last completed
+cursor in place. The keyword stage records case-insensitive substring matches
+and drop reasons. X bookmarks and Likes bypass the inclusion requirement, and
+suppression applies to every source. Grouping checks identifiers and canonical
+URLs before comparing embeddings. Ratings update the interest profile used by
+later rankings. The default digest uses extractive summaries.
 
-The current interfaces are the CLI and Python APIs, including
-[tool functions](src/rumen/mcp_tools.py) that an external MCP host can expose.
-A web dashboard and an MCP host are not bundled.
+## Component map
+
+```mermaid
+flowchart TD
+    subgraph inputs["Source input"]
+        adapters["adapters + ingest"]
+        caches["podcasts + paperpile"]
+        connectors["Browser connectors"]
+        caches -->|"Publish local caches"| adapters
+        connectors -->|"Publish snapshots"| adapters
+    end
+    subgraph processing["Curation"]
+        jobs["jobs + config"]
+        stages["classifier, keyword_filter,<br/>grouping, ranking, digest"]
+        taxonomy["taxonomy"]
+        models["embeddings + llm"]
+        lifecycle["source_maintenance + YouTube and Reddit lifecycle"]
+        jobs -->|"Run stages"| stages
+        taxonomy -->|"Defines facets and labels"| stages
+        models -->|"Supply vectors and model calls"| stages
+        jobs -->|"Run source maintenance"| lifecycle
+    end
+    store[("storage + models + db")]
+    subgraph interfaces["Readers and reviewers"]
+        local["cli + web + views + mcp_tools"]
+        api["sources_api"]
+        backlog["backlog_mining"]
+        export["evidence_export"]
+    end
+    jobs -->|"Runs ingestion"| adapters
+    adapters -->|"Persist normalized items"| store
+    stages -->|"Read and update curation state"| store
+    lifecycle -->|"Reconcile source changes"| store
+    local -->|"Read and manage curation"| store
+    api -->|"Reads selected columns"| store
+    backlog -->|"Reads evidence and stores reviews"| store
+    export -->|"Reads selected evidence"| store
+```
+
+| Area | Responsibility |
+| --- | --- |
+| Source lifecycle | Append adapters track ingestion progress. Mutable sources can reconcile edits and removals. YouTube maintenance tracks playlist membership, metadata and optional captions. Reddit retention handles expiry and explicit confirmed purge. |
+| Taxonomy and models | SKOS concepts define facets. Donor crosswalks, human corrections, fit and evaluation tools, and taxonomy audits maintain the labels. Embeddings use a local semantic model when installed, with a hashing fallback. LLM calls use configurable subprocess commands. |
+| Storage and health | SQLAlchemy models and Alembic migrations support SQLite and Postgres. Storage operations track ingest and maintenance runs, drops, grouping decisions, ratings and digests. Health commands report freshness and failures. |
+| Local interfaces | The CLI, web dashboard, and [Python MCP tool functions](src/rumen/mcp_tools.py) expose stored results. The Python functions include rating and classification-correction writes for trusted callers. |
+| Read-only sharing | The Sources API filters item, source and digest responses. The evidence-export API produces scrubbed JSONL when its Python caller supplies a scrubber. |
+| Backlog mining | Candidate generation uses curated evidence, a target and a task template. Review records decisions. Explicit promotion hands approved work to Beads. |
+
+## Sources API and MCP search
+
+Install `uv sync --locked --extra sources-api` for the service and its search
+clients. `rumen sources-api serve` exposes REST and streamable HTTP MCP through
+one app. TCP data requests require an allowlisted ingress identity. An optional
+owner-only Unix socket verifies the connecting process's user ID. The service
+requires a private protected-identity file and filters selected fields, whole
+records, responses and logs.
+
+```mermaid
+flowchart TD
+    cli["rumen sources-api search"]
+    stdio["rumen sources-api search-mcp<br/>One stdio tool: search"]
+    mcp["HTTP MCP client"]
+    rest["REST client"]
+    client["Shared search client"]
+    access["Loopback TCP via trusted ingress<br/>or same-user Unix socket"]
+    routes["REST routes /v1/*"]
+    tools["HTTP MCP /mcp"]
+    reader["Shared reader and output filters"]
+    db[("Curation database")]
+    cli --> client
+    stdio --> client
+    client -->|"GET /v1/items over socket or HTTPS"| access
+    rest -->|"Calls REST"| access
+    mcp -->|"Calls MCP"| access
+    access --> routes
+    access --> tools
+    routes --> reader
+    tools --> reader
+    reader -->|"Reads allowlisted columns"| db
+```
+
+| HTTP MCP tool | REST route | Result |
+| --- | --- | --- |
+| `search_items` | `GET /v1/items` | Newest-first page, with text, source and time filters and an optional next cursor |
+| `get_item` | `GET /v1/items/{id}` | One visible item |
+| `list_sources` | `GET /v1/sources` | Visible source catalogue |
+| `get_digest` | `GET /v1/digests/latest` or `GET /v1/digests/{id}` | Visible digest entries |
+
+For search options, run `rumen sources-api search --help`. The CLI and the single
+stdio `search` tool reuse the REST search route. The serving process owns database
+access. See [dependency settings](pyproject.toml) and the
+[Sources API package](src/rumen/sources_api/__init__.py).
+
+## Scheduled bookmarks pull
+
+In a configured deployment, an external scheduler triggers the operations
+wrapper. The bookmark step uses the external `ft sync` command to update a local
+SQLite cache. The curation entry point reads whichever bookmark cache the source
+configuration selects. The wrapper logs a warning and still starts curation if
+its bookmark step fails.
+
+```mermaid
+flowchart TD
+    scheduler["External scheduler"] --> wrapper["Operations wrapper"]
+    wrapper --> sync["Bookmarks wrapper and ft sync"]
+    sync -->|"Updates on success"| cache[("Local bookmarks cache")]
+    sync -->|"Curation starts after success or failure"| run["Curation entry point"]
+    cache -->|"Configured adapter reads cache"| run
+    run --> pipeline["Ingest through rank"]
+```
+
+The bookmark wrapper can refresh its browser session and retry through the
+refresh helper when authorization fails. The bookmark adapter also checks cache
+freshness. Chrome bookmarks and Chrome Reading List use their own inputs and do
+not use this pull.
 
 ## From digests to enhancement tasks
 
@@ -89,9 +201,10 @@ with rumen.
 flowchart TD
     subgraph engine["rumen: curation and opt-in mining"]
         sources["Configured sources"] --> pipeline["Curate source evidence"]
-        pipeline --> digests["Digests and saved views"]
+        pipeline --> digests["Digests"]
+        pipeline --> views["Saved views"]
         pipeline --> mining["Opt-in candidate mining"]
-        digests --> mining
+        digests -->|"Optional context"| mining
         mining --> review["Candidate review"]
         review -->|"Reviewer approval"| promotion["Create or update tasks"]
         review -->|"No task promotion"| knowledge["Retain, defer or reject"]
@@ -130,7 +243,8 @@ evaluated.
 | --- | --- | --- |
 | Current | Core curation | Opt-in adapters, faceted classification, cross-source deduplication, personalized ranking, and periodic digests, with SQLite/Postgres storage, saved views, ratings, and classification corrections. |
 | Current | Digest-to-backlog feedback | Evidence-backed candidate mining, existing-task checks, backlog review and revision, cross-candidate evidence, and explicit Beads promotion. Coding and deployment remain outside the engine. |
-| Next (proposed) | Browsing and review | A web interface for saved views, digest reading, candidate/backlog review and feedback, plus interactive duplicate review built on the existing filtering, correction, merge and unmerge APIs. |
+| Current | Browsing and search | Web dashboard for items, saved views, digests, feedback and backlog review. Read-only Sources API with REST and MCP search. |
+| Next (proposed) | Duplicate review | Interactive duplicate review built on the existing merge and unmerge APIs. |
 | Next (proposed) | Metadata sources | Opt-in security-advisory and scholarly-metadata adapters with stable identifiers, incremental updates, and documented access and reuse requirements. |
 | Later (exploratory) | Broader improvement-loop integrations | More convenient development-workflow handoffs and outcome feedback, evaluated against explicit quality and approval boundaries rather than assumed autonomous code changes. |
 | Later (exploratory) | Adaptive relevance | Multiple interest profiles and diagnostics for profile drift and digest diversity; evaluate feedback-driven classifier and deduplication tuning against explicit quality checks. |
@@ -143,13 +257,8 @@ evaluated.
 
 ## Installation
 
-Clone the repository once, then install with uv. These commands
-use a POSIX shell; on Windows use the virtual environment's activation command.
-
-```bash
-git clone https://github.com/sergeiwallace/rumen.git
-cd rumen
-```
+Run these commands from your checkout. On Windows use the virtual environment's
+activation command for your shell.
 
 ```bash
 uv sync --locked
@@ -171,13 +280,15 @@ in one command.
 
 | Extra | Enables |
 | --- | --- |
-| `dev` | pytest, pytest-xdist and pinned Ruff checks |
+| `dev` | pytest, pytest-xdist, pinned Ruff checks and web test dependencies |
 | `taxonomy` | RDF/SKOS loading, validation and materialization with rdflib and skosify |
 | `feeds` | RSS/Atom adapter parsing with feedparser |
 | `reddit` | Subreddit API adapter with PRAW; saved-items cache reading needs no extra |
 | `embeddings` | SentenceTransformer semantic embeddings; heavy model dependencies and first-use model download |
 | `hmc-fit` | Optional cleanlab quality checks for hierarchical classifier fitting |
 | `local-llm` | Empty discoverability extra; install and configure the external Ollama runtime separately |
+| `web` | Dashboard for run status, items, digests, saved views, keywords and backlog review |
+| `sources-api` | Read-only REST and HTTP MCP service, CLI search and stdio MCP search |
 | `youtube-transcripts` | Opt-in unofficial caption enrichment; official playlist discovery needs no extra |
 
 Weak-supervision bootstrap is deferred from this release because Snorkel has
@@ -213,6 +324,58 @@ using the [tested template merge](docs/configuration.md), replace
 its placeholders and run again. Rumen never chooses SQLite implicitly. Set
 `RUMEN_DB_DSN` or `database.dsn`; the environment takes precedence.
 
+### Run exit codes
+
+| Exit code | Meaning |
+| --- | --- |
+| `0` | The pipeline completed and at least one source ingested successfully, or there were no sources to ingest. A source that completes with zero new items counts as successful. |
+| `1` | A permanent pipeline failure occurred, or every source failed and at least one failure was permanent. |
+| `75` | The run failed and all failures that determined the exit code were transient. The scheduler can redeliver it. |
+
+The run summary lists failed ingests in `failed_sources` and emits a warning
+for each on stderr. Use `rumen feed status` for the recorded failure and
+`rumen feed health` for each source's latest run status and freshness.
+
+## Web interface
+
+```bash
+uv sync --locked --extra web
+RUMEN_DB_DSN=sqlite:///rumen.db uv run --no-sync rumen web
+```
+
+Open <http://127.0.0.1:8000/> to see recent ingestion and maintenance runs and
+saved-view filter warnings. The page uses the same data as `rumen feed status`.
+Open **Items** to browse up to 100 matches, filter by saved view, category, source,
+or text, and sort by date, relevance score, or source. Grouped items can be rated
+inline using the same feedback as `rumen feed rate`.
+Open **Saved views** to switch between saved feed filters. The marked default opens
+first, or all items appear when no default is marked. Open **Digest** for the latest
+generated digest, with sections you can expand as needed.
+Open **Keywords** to add, edit, or remove inclusion and suppression keywords used by
+the pipeline. Open **Manage views** to create a saved view with optional category and
+source filters, rename an existing view, or delete it. Saved views are shared with
+`rumen feed items --view` and the MCP item query.
+Open **Backlog** to browse candidates and filter by state, for example with
+`/backlog?state=draft`. Select a candidate ID to review its evidence, disposition
+history, task links, and recommendations. These pages share their data with
+`rumen backlog list` and `rumen backlog show`.
+
+Backlog review controls require `web.auth_token` and a loopback bind. Enter the
+configured authorization value in the review panel to authorize same-origin
+preview and confirmation requests. A confirmed review records the disposition as
+`web` with a timestamp. To file a task, explicitly choose **Create task** or
+**Promote as a related task** and provide the existing task's `store:key` for the
+latter. The preview shows the task before you confirm. New tasks are unassigned,
+P3, and labelled `source:backlog-mining`, with the candidate ID in the description.
+Repeated confirmation cannot file a second task for the same candidate.
+
+Use `--host` or `--port` to override the default address. Pass `--config` or set
+`RUMEN_CONFIG` to use your pipeline configuration.
+
+For a non-loopback bind, set `web.auth_token` in your private JSON configuration.
+When configured, clients authenticate each request with HTTP Bearer
+authentication. Serve remote clients over HTTPS through a reverse proxy.
+
 ## Configuration, databases, and adapters
 
 [Configuration](docs/configuration.md) lists every loader setting, default,
@@ -228,24 +391,26 @@ it does not fall back to SQLite.
 
 ## Adapters
 
-Every source is opt-in. Cache readers require existing compatible upstream data;
-they do not synchronize those services themselves. The two disabled templates
-need additional settings before enabling. See [source settings](docs/configuration.md).
+Every source is opt-in. Cache readers require existing compatible upstream data.
+The disabled templates need additional settings before enabling. See
+[source settings](docs/configuration.md).
 
 | Source type | Input | Template | Extra |
 | --- | --- | --- | --- |
 | `bookmarks` | Local bookmark cache | [bookmarks](config/templates/bookmarks.json) | Base |
 | `chrome_bookmarks` | Local browser bookmarks JSON | [chrome_bookmarks](config/templates/chrome_bookmarks.json) | Base |
-| `chrome_reading_list` | Local connector snapshot; disabled template | [chrome_reading_list](config/templates/chrome_reading_list.json) | Base; browser connector not bundled |
+| `chrome_reading_list` | Local connector snapshot; disabled template | [chrome_reading_list](config/templates/chrome_reading_list.json) | Base cache reader; browser setup is separate |
 | `github_releases` | Repository release Atom feed | [github_releases](config/templates/github_releases.json) | Base |
 | `github_repository` | Repository metadata API | [github_repository](config/templates/github_repository.json) | Base |
 | `github_stars` | Authenticated user's stars | [github_stars](config/templates/github_stars.json) | Base |
 | `github_stars_list` | Named star list | [github_stars_list](config/templates/github_stars_list.json) | Base |
 | `hacker_news` | Search queries | [hacker_news](config/templates/hacker_news.json) | Base |
 | `hf_daily_papers` | Daily paper listings | [hf_daily_papers](config/templates/hf_daily_papers.json) | Base |
+| `likes` | X Likes through a configured browser session and external CDP client | [likes](config/templates/likes.json) | Base adapter |
 | `npm_registry` | Package registry releases | [npm_registry](config/templates/npm_registry.json) | Base |
 | `paperpile` | Existing local library cache | [paperpile](config/templates/paperpile.json) | Base |
 | `reddit_saved` | Existing saved-items cache | [reddit_saved](config/templates/reddit_saved.json) | Base |
+| `reddit_upvoted` | Existing upvoted-items cache (same cache DB as saved) | [reddit_upvoted](config/templates/reddit_upvoted.json) | Base |
 | `reddit_subreddits` | Subreddit API; disabled template | [reddit_subreddits](config/templates/reddit_subreddits.json) | `reddit` |
 | `rss_atom` | Public HTTPS RSS/Atom feed | [rss_atom](config/templates/rss_atom.json) | `feeds` |
 | `spotify_podcasts` | Existing local podcast cache | [spotify_podcasts](config/templates/spotify_podcasts.json) | Base |
@@ -255,10 +420,17 @@ need additional settings before enabling. See [source settings](docs/configurati
 
 `rumen --help` lists commands; each command accepts `--help`. The main public
 operations are `run` (ingest through ranking), `digest` (generate), and `feed`
-(`items`, `status`, `digest`, `rate`). `classify review` records human facet
-assignments and `classify metrics` shows telemetry. `fit-classifier` fits bundles;
-`taxonomy-audit` runs taxonomy maintenance. `reddit purge` is an explicit,
+(`items`, `status`, `health`, `digest`, `rate`). `classify review` records human facet
+assignments and `classify metrics` shows telemetry. `fit-classifier` fits bundles
+(`--model head` fits a linear head with a cross-validated threshold instead of centroids);
+`taxonomy-audit` runs taxonomy maintenance. `titles-generate --config PATH`
+pre-generates a bounded batch of display titles after ranking. Run it as a
+separate job when pre-generation is useful. `reddit purge` is an explicit,
 confirmed deletion operation.
+
+`teacher-pass`, `gold-sample` and `fit-classifier` support preparing and
+evaluating facet labels and models. The `export-evidence` CLI currently exits
+with a scrubber-unavailable error when run directly.
 
 `backlog mine` generates candidate drafts; `backlog list` and `backlog show` expose
 the queue and evidence; `backlog review` records an attributed reviewer action.
@@ -266,7 +438,8 @@ Its explicit `--promote-as` options (`new`, `related`, `shared-epic`, `update`,
 `status`) can write to Beads through `bd`. These are not implied by mining or
 acceptance. Use `rumen backlog review --help` for the required actor, rationale,
 task selection and operation-specific safeguards. The Python APIs also expose
-candidate-family revision and undo/redo controls.
+candidate-family revision and undo/redo controls. `backlog release --dry-run`
+previews release actions for approved drafts in one Beads store.
 
 `run --digest` generates a digest after processing; `--digest-period-days` selects
 the window. `digest --period-start` and `--period-end` accept explicit boundaries;
@@ -290,7 +463,7 @@ separate mining results and alert status.
 | [src/rumen/jobs.py](src/rumen/jobs.py) | Pipeline orchestration |
 | [src/rumen/backlog_mining/](src/rumen/backlog_mining/__init__.py) | Candidate mining, evidence, review history, read-only task inventory, explicit promotion and session-plan projection |
 | [src/rumen/models.py](src/rumen/models.py) | SQLAlchemy tables; see [data model](docs/data-model.md) |
-| [src/rumen/db/migrate.py](src/rumen/db/migrate.py) | Alembic migration runner; revisions live alongside it |
+| [src/rumen/db/migrate.py](src/rumen/db/migrate.py) | Alembic migration runner; revisions live alongside it. Set `RUMEN_MIGRATION_LOCATIONS` (os path separator list) to apply extra revision directories, for example a downstream distribution's own branch |
 | [src/rumen/embeddings.py](src/rumen/embeddings.py) | Embedding provider seam |
 | [src/rumen/llm.py](src/rumen/llm.py) | Subprocess LLM seam |
 | [config.example.json](config.example.json) | Minimal configuration; adapter templates are listed above |
@@ -317,7 +490,7 @@ expectations and [environment](docs/environment.md) for test controls.
 - Optional adapters require their corresponding extras, such as `.[feeds]` for
   RSS/Atom and `.[reddit]` for Reddit.
 - The default digest is extractive. Abstractive digest generation requires an
-  explicitly configured local LLM command.
+  explicitly configured LLM command.
 - SQLite is suitable for local use; use Postgres for shared or production
   deployments.
 - Backlog mining is opt-in and requires target/template configuration, usable
@@ -342,9 +515,9 @@ for setup, tests, pull-request expectations, and the public/private boundary.
 The public repository history begins at a clean root commit. The release policy is
 that private pre-launch history will not be published.
 
-rumen is developed alongside a private codebase that runs ahead of it. Features,
-such as a web dashboard, move here as they are made ready for public use. This
-README describes only what this repository contains.
+rumen is developed alongside a private codebase that runs ahead of it. Features
+move here as they are made ready for public use. This README describes only what
+this repository contains.
 
 ## License
 

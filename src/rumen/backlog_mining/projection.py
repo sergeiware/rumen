@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from rumen.backlog_mining.review import RenderedCandidate
-from rumen.models import BacklogCandidate
+
+if TYPE_CHECKING:
+    from rumen.models import BacklogCandidate
+    from rumen.storage import BacklogReviewTarget
 
 
 class CcTaskCreationDisabledError(ValueError):
@@ -21,7 +24,7 @@ class CandidateNotApprovedForProjectionError(ValueError):
 
 
 def build_cc_task_plan(
-    candidate: BacklogCandidate,
+    candidate: BacklogCandidate | BacklogReviewTarget,
     draft: RenderedCandidate,
     *,
     enabled: bool,

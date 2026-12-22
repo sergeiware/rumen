@@ -1,0 +1,10 @@
+{
+  "source_id": "source_id",
+  "url": "source_path",
+  "source": "kind",
+  "title": "title",
+  "content": "extracted_text",
+  "extracted_at": "extracted_at",
+  "content_sha256": "content_sha256",
+  "labelled_outcome": "labelled_outcome"
+}

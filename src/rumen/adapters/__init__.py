@@ -11,10 +11,13 @@ from rumen.adapters.base import (
     SourceAdapter,
     SourceChange,
 )
+from rumen.adapters.bookmarks import is_bookmarks_source
 from rumen.adapters.chrome_reading_list import (
     ChromeReadingListAdapter,
     ChromeReadingListError,
 )
+from rumen.adapters.graze import GrazeAdapter
+from rumen.adapters.likes import LIKES_SOURCE
 from rumen.adapters.spotify_podcasts import (
     SpotifyPodcastAdapter,
     SpotifyPodcastCacheError,
@@ -24,9 +27,15 @@ __all__ = [
     "ChangeSourceAdapter",
     "ChromeReadingListAdapter",
     "ChromeReadingListError",
+    "GrazeAdapter",
     "RawItem",
     "SourceAdapter",
     "SourceChange",
     "SpotifyPodcastAdapter",
     "SpotifyPodcastCacheError",
+    "is_x_derived",
 ]
+
+
+def is_x_derived(source: str) -> bool:
+    return source == LIKES_SOURCE or is_bookmarks_source(source)

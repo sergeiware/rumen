@@ -26,8 +26,6 @@ class RawItem:
     category: str | None = None
     categories: list[str] | None = None
     domains: list[str] | None = None
-    # Adapter-specific extras carried through onto the item (e.g. github_urls,
-    # expanded_text_links) without a dedicated column.
     metadata: dict = field(default_factory=dict)
 
 
@@ -52,11 +50,13 @@ class SourceChange:
 
 @dataclass(slots=True)
 class FetchResult:
-    """Items plus opaque, durable state returned by replay-oriented adapters."""
+    """Items and durable state, with an optional override or hold for the ingest cursor."""
 
     items: list[RawItem]
     next_state: dict
     diagnostics: dict
+    high_water_mark: datetime | None = None
+    preserve_high_water_mark: bool = False
 
 
 class StatefulFetchError(RuntimeError):

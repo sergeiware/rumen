@@ -36,20 +36,20 @@ class _OkLlm:
 def test_fallback_returns_first_backend_success() -> None:
     first, second = _OkLlm("primary"), _OkLlm("secondary")
     assert FallbackLlmCommand([first, second]).run("p") == "primary"
-    assert second.calls == 0  # short-circuits — the second tier is never tried
+    assert second.calls == 0
 
 
 def test_fallback_falls_through_to_next_backend_on_failure() -> None:
     down, up = _FailLlm(), _OkLlm("secondary")
     assert FallbackLlmCommand([down, up]).run("p") == "secondary"
-    assert down.calls == 1 and up.calls == 1  # tried the primary, then fell to the next
+    assert down.calls == 1 and up.calls == 1
 
 
 def test_fallback_reraises_when_all_backends_fail() -> None:
     a, b = _FailLlm(), _FailLlm()
     with pytest.raises(RuntimeError, match="backend down"):
         FallbackLlmCommand([a, b]).run("p")
-    assert a.calls == 1 and b.calls == 1  # every tier attempted before giving up
+    assert a.calls == 1 and b.calls == 1
 
 
 def test_fallback_requires_at_least_one_backend() -> None:
@@ -58,7 +58,6 @@ def test_fallback_requires_at_least_one_backend() -> None:
 
 
 def test_subprocess_runs_exactly_the_configured_command() -> None:
-    # `cat` echoes stdin → proves the prompt is passed to the configured argv on stdin.
     cmd = SubprocessLlmCommand(["cat"])
     assert cmd.run("hello prompt") == "hello prompt"
 
@@ -86,9 +85,7 @@ def test_parse_json_response_raises_on_garbage() -> None:
 
 
 def test_llm_module_never_reads_environment() -> None:
-    # No env reads at all → ANTHROPIC_API_KEY (or any metered key) is never picked up
-    # implicitly; the subprocess inherits the operator's env unchanged.
     src = inspect.getsource(llm_mod)
     assert "os.environ" not in src
     assert "getenv" not in src
-    assert "import os" not in src  # the module never touches the environment
+    assert "import os" not in src
