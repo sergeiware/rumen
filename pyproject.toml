@@ -19,10 +19,10 @@ dependencies = [
 
 [project.optional-dependencies]
 reddit = [
-    "praw>=8.0.3,<9",
+    "praw>=8.0.3",
 ]
 feeds = [
-    "feedparser>=6.0.14,<7",
+    "feedparser>=6.0.14",
 ]
 dev = [
     "rumen[web]",
@@ -56,7 +56,7 @@ sources-api = [
     "PyJWT[crypto]>=2.10.1",
 ]
 youtube-transcripts = [
-    "youtube-transcript-api==1.2.6",
+    "youtube-transcript-api>=1.2.6",
 ]
 curation = [
     "beads-curate",
