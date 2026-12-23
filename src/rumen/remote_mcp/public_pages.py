@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from starlette.responses import HTMLResponse
+from pathlib import Path
+
+from starlette.responses import HTMLResponse, Response
 from starlette.routing import Route
 
 STYLE = "body{font:16px/1.5 system-ui,sans-serif;max-width:40rem;margin:2rem auto;padding:0 1rem}"
@@ -41,10 +43,39 @@ TERMS = (
 )
 
 
+ICON_DIR = Path(__file__).parent / "icons"
+ICON_FILES = {
+    "/favicon.svg": ("favicon.svg", "image/svg+xml"),
+    "/favicon.ico": ("favicon.ico", "image/x-icon"),
+    "/favicon-16.png": ("favicon-16.png", "image/png"),
+    "/favicon-32.png": ("favicon-32.png", "image/png"),
+    "/apple-touch-icon.png": ("apple-touch-icon.png", "image/png"),
+    "/icon-512.png": ("icon-512.png", "image/png"),
+}
+ICON_LINKS = (
+    '<link rel="icon" href="/favicon.svg" type="image/svg+xml">'
+    '<link rel="icon" href="/favicon-32.png" sizes="32x32" type="image/png">'
+    '<link rel="icon" href="/favicon.ico" sizes="any">'
+    '<link rel="apple-touch-icon" href="/apple-touch-icon.png">'
+)
+
+
+def _icon(filename: str, media_type: str):
+    data = (ICON_DIR / filename).read_bytes()
+
+    async def handler(_request):
+        return Response(
+            data, media_type=media_type, headers={"Cache-Control": "public, max-age=86400"}
+        )
+
+    return handler
+
+
 def _page(title: str, body: str):
     html = (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8"><title>{title}</title>'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"{ICON_LINKS}"
         f"<style>{STYLE}</style></head><body>{body}</body></html>"
     )
 
@@ -58,4 +89,8 @@ PUBLIC_PAGES = [
     Route("/", _page("Rumen", HOME), methods=["GET", "HEAD"]),
     Route("/privacy", _page("Rumen privacy policy", PRIVACY), methods=["GET", "HEAD"]),
     Route("/terms", _page("Rumen terms", TERMS), methods=["GET", "HEAD"]),
+    *[
+        Route(path, _icon(name, media), methods=["GET", "HEAD"])
+        for path, (name, media) in ICON_FILES.items()
+    ],
 ]

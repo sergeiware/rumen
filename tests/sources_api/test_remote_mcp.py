@@ -885,3 +885,22 @@ async def test_given_no_login_when_public_pages_are_requested_then_privacy_and_t
         assert needle in response.text
         assert response.headers["content-type"].startswith("text/html")
     assert (await client.get("/oauth/token")).status_code == 405
+
+
+async def test_given_no_login_when_icons_are_requested_then_the_mark_is_served_and_linked(pilot):
+    client, *_ = pilot
+    home = await client.get("/")
+    for href in ("/favicon.svg", "/favicon.ico", "/apple-touch-icon.png"):
+        assert f'href="{href}"' in home.text
+    for path, media in (
+        ("/favicon.svg", "image/svg+xml"),
+        ("/favicon.ico", "image/x-icon"),
+        ("/favicon-16.png", "image/png"),
+        ("/favicon-32.png", "image/png"),
+        ("/apple-touch-icon.png", "image/png"),
+        ("/icon-512.png", "image/png"),
+    ):
+        response = await client.get(path)
+        assert response.status_code == 200
+        assert response.headers["content-type"] == media
+        assert len(response.content) > 100
