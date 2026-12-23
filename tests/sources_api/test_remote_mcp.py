@@ -871,8 +871,25 @@ async def test_given_google_grant_when_login_mode_or_subject_changes_then_token_
     digest = hashlib.scrypt(PASSWORD.encode(), salt=salt, n=16384, r=8, p=1, dklen=32)
     update(password_hash=f"{salt.hex()}:{digest.hex()}")
     assert (await search(client, access)).status_code == 200
+    kept = await token(
+        client,
+        client_id,
+        "",
+        grant_type="refresh_token",
+        refresh_token=grant_response.json()["refresh_token"],
+    )
+    assert kept.status_code == 200
     update(**change)
     assert (await search(client, access)).status_code == 401
+    renewed = await token(
+        client,
+        client_id,
+        "",
+        grant_type="refresh_token",
+        refresh_token=kept.json()["refresh_token"],
+    )
+    assert renewed.status_code in {400, 401}
+    assert "access_token" not in renewed.json()
 
 
 async def test_given_no_login_when_public_pages_are_requested_then_privacy_and_terms_are_served(
