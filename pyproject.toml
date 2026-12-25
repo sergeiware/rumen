@@ -30,7 +30,7 @@ dev = [
     "rumen[curation]",
     "pytest>=8.0",
     "pytest-xdist>=3.9.0",
-    "ruff==0.17.7",
+    "ruff==0.17.8",
 ]
 embeddings = [
     "sentence-transformers>=6.2.0",
