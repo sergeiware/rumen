@@ -10,7 +10,7 @@ from sqlalchemy import and_, or_, select
 from sqlalchemy.orm import Session
 
 from rumen.adapters.bookmarks import BOOKMARKS_SOURCE
-from rumen.adapters.likes import LIKES_SOURCE
+from rumen.adapters.x_sources import LIKES_PREFIX, is_likes_source
 from rumen.models import FeedItem, MergeLog
 
 logger = logging.getLogger(__name__)
@@ -22,7 +22,7 @@ DUPLICATE_STATUS = "duplicate"
 def x_derived_source_clause():
     """Return a SQLAlchemy predicate matching all X-derived feed item sources."""
     return or_(
-        FeedItem.source == LIKES_SOURCE,
+        FeedItem.source.like(f"{LIKES_PREFIX}%"),
         FeedItem.source == BOOKMARKS_SOURCE,
         FeedItem.source.like(f"{BOOKMARKS_SOURCE}:%"),
     )
@@ -35,7 +35,7 @@ def _source_rank(source: str) -> int:
         return 1
     if source == BOOKMARKS_SOURCE:
         return 2
-    if source == LIKES_SOURCE:
+    if is_likes_source(source):
         return 3
     return 4
 
@@ -54,7 +54,7 @@ def deduplicate_x_saved(
     """Mark duplicate active X-derived rows as ``duplicate`` while preserving all row data.
 
     Anchor selection keeps the richest X-derived row (preferring ``bookmarks:personal`` over
-    ``bookmarks`` over ``likes:personal``, then lowest ``id``). Every demoted row is logged in
+    ``bookmarks`` over any ``likes:<name>``, then lowest ``id``). Every demoted row is logged in
     ``merge_log`` when linked to a ``topic_entity_id`` and returned in ``entries`` so the
     operation is auditable and reversible via :func:`restore_x_saved_duplicates`.
     """

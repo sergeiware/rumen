@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 from rumen import grouping
 from rumen.adapters import is_x_derived
 from rumen.adapters.bookmarks import BOOKMARKS_SOURCE
-from rumen.adapters.likes import LIKES_SOURCE
+from rumen.adapters.x_sources import LIKES_PREFIX
 from rumen.db.engine import batched_write_mode
 from rumen.grouping.merge import (
     _entity_items,
@@ -278,7 +278,8 @@ class _IdentityBatches:
             .where(
                 FeedItem.status == "active",
                 FeedItem.topic_entity_id.is_not(None),
-                (FeedItem.source.in_((BOOKMARKS_SOURCE, LIKES_SOURCE)))
+                (FeedItem.source == BOOKMARKS_SOURCE)
+                | FeedItem.source.startswith(LIKES_PREFIX)
                 | FeedItem.source.startswith(f"{BOOKMARKS_SOURCE}:"),
             )
             .order_by(FeedItem.id)

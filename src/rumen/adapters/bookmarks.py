@@ -215,8 +215,7 @@ class BookmarksAdapter:
         if age > self.staleness_threshold:
             return (
                 f"SYNC_STALE: bookmarks DB last synced {max_synced.isoformat()} "
-                f"({age} ago, > {self.staleness_threshold}) — upstream X sync may be broken "
-                "(GraphQL doc_id rotation / auth_token expiry)."
+                f"({age} ago, > {self.staleness_threshold}) — the sync that fills it may be broken."
             )
         return None
 

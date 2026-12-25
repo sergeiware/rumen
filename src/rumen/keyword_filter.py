@@ -26,15 +26,17 @@ from typing import Protocol
 from sqlalchemy.orm import Session
 
 from rumen.adapters.bookmarks import BOOKMARKS_SOURCE, is_bookmarks_source
-from rumen.adapters.likes import LIKES_SOURCE
+from rumen.adapters.x_sources import LIKES_SOURCE, is_likes_source
 from rumen.models import FeedKeyword
 
 _BYPASS_SOURCES = frozenset({BOOKMARKS_SOURCE, LIKES_SOURCE})
 
 
 def bypasses_inclusion(source: str, bypass_sources: frozenset[str]) -> bool:
-    return source in bypass_sources or (
-        BOOKMARKS_SOURCE in bypass_sources and is_bookmarks_source(source)
+    return (
+        source in bypass_sources
+        or (BOOKMARKS_SOURCE in bypass_sources and is_bookmarks_source(source))
+        or (LIKES_SOURCE in bypass_sources and is_likes_source(source))
     )
 
 

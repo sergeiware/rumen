@@ -406,7 +406,6 @@ The disabled templates need additional settings before enabling. See
 | `github_stars_list` | Named star list | [github_stars_list](config/templates/github_stars_list.json) | Base |
 | `hacker_news` | Search queries | [hacker_news](config/templates/hacker_news.json) | Base |
 | `hf_daily_papers` | Daily paper listings | [hf_daily_papers](config/templates/hf_daily_papers.json) | Base |
-| `likes` | X Likes through a configured browser session and external CDP client | [likes](config/templates/likes.json) | Base adapter |
 | `npm_registry` | Package registry releases | [npm_registry](config/templates/npm_registry.json) | Base |
 | `paperpile` | Existing local library cache | [paperpile](config/templates/paperpile.json) | Base |
 | `reddit_saved` | Existing saved-items cache | [reddit_saved](config/templates/reddit_saved.json) | Base |
@@ -415,6 +414,10 @@ The disabled templates need additional settings before enabling. See
 | `rss_atom` | Public HTTPS RSS/Atom feed | [rss_atom](config/templates/rss_atom.json) | `feeds` |
 | `spotify_podcasts` | Existing local podcast cache | [spotify_podcasts](config/templates/spotify_podcasts.json) | Base |
 | `youtube_playlist` | Official playlist API | [youtube_playlist](config/templates/youtube_playlist.json) | Base; `youtube-transcripts` for optional captions |
+
+Another package can add a source type. It names a callable under the entry point group
+`rumen.source_adapters`. The name of the entry point is the source type. The callable takes
+the source's JSON object and returns an adapter as defined in `rumen.adapters.base`.
 
 ## CLI
 
