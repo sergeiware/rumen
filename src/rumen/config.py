@@ -18,7 +18,7 @@ import unicodedata
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import timedelta
-from functools import partial
+from importlib.metadata import entry_points
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -31,8 +31,6 @@ from rumen.adapters.github_repository import GitHubRepositoryAdapter
 from rumen.adapters.github_stars import GitHubStarredAdapter, GitHubStarredListAdapter
 from rumen.adapters.hacker_news import HackerNewsAdapter
 from rumen.adapters.hf_daily_papers import HfDailyPapersAdapter
-from rumen.adapters.likes import X_HANDLE, LikesAdapter
-from rumen.adapters.likes_cdp import DEFAULT_CDP_CLIENT, open_likes_pages
 from rumen.adapters.npm_registry import NpmRegistryAdapter
 from rumen.adapters.paperpile import PaperpileAdapter
 from rumen.adapters.reddit import RedditSavedAdapter
@@ -355,8 +353,6 @@ def _build_adapter(spec: dict) -> SourceAdapter | ChangeSourceAdapter:
             name=spec.get("name", BOOKMARKS_SOURCE),
             staleness_threshold=timedelta(hours=spec.get("staleness_hours", 48)),
         )
-    if kind == "likes":
-        return _build_likes_adapter(spec)
     if kind == "reddit_saved":
         _validate_reddit_saved_spec(spec)
         return RedditSavedAdapter(
@@ -442,6 +438,22 @@ def _build_adapter(spec: dict) -> SourceAdapter | ChangeSourceAdapter:
                 timedelta(hours=spec["staleness_hours"]) if "staleness_hours" in spec else None
             ),
         )
+    return _build_plugged_in_adapter(kind, spec)
+
+
+SOURCE_ADAPTER_GROUP = "rumen.source_adapters"
+
+
+def _build_plugged_in_adapter(kind: object, spec: dict) -> SourceAdapter | ChangeSourceAdapter:
+    """Build a source type that another package offers.
+
+    The package names a callable under the entry point group ``rumen.source_adapters``. The
+    entry point's name is the source type. The callable takes the source's JSON object and
+    returns an adapter.
+    """
+    offered = entry_points(group=SOURCE_ADAPTER_GROUP, name=kind) if isinstance(kind, str) else ()
+    for entry_point in offered:
+        return entry_point.load()(spec)
     raise ValueError(f"unknown source type: {kind!r}")
 
 
@@ -476,19 +488,6 @@ _REDDIT_SUBREDDITS_KEYS = frozenset(
     }
 )
 _PAPERPILE_KEYS = frozenset({"type", "host", "profile", "db_path", "staleness_hours"})
-_LIKES_KEYS = frozenset(
-    {
-        "type",
-        "host",
-        "profile_handle",
-        "cdp_port",
-        "cdp_client_path",
-        "max_pages",
-        "max_items",
-        "min_delay_seconds",
-        "max_delay_seconds",
-    }
-)
 _SPOTIFY_PODCASTS_KEYS = frozenset({"type", "host", "profile", "db_path", "staleness_hours"})
 _CHROME_READING_LIST_KEYS = frozenset(
     {"type", "host", "enabled", "profile", "inbox_path", "minimum_chrome_version"}
@@ -607,31 +606,6 @@ def _validate_hf_daily_papers_spec(spec: dict) -> None:
     unknown = set(spec) - _HF_DAILY_PAPERS_KEYS
     if unknown:
         raise ValueError(f"unknown hf_daily_papers source keys: {', '.join(sorted(unknown))}")
-
-
-def _build_likes_adapter(spec: dict) -> LikesAdapter:
-    _validate_source_keys(spec, "likes", _LIKES_KEYS)
-    profile = spec.get("profile_handle")
-    if not isinstance(profile, str) or not X_HANDLE.fullmatch(profile):
-        raise ValueError("likes profile_handle must be an X handle")
-    client = spec.get("cdp_client_path", DEFAULT_CDP_CLIENT)
-    if not isinstance(client, str) or not client.strip():
-        raise ValueError("likes cdp_client_path must be a non-empty path")
-    port = _validate_int(spec, "likes", "cdp_port", default=0, minimum=1, maximum=65535)
-    min_delay = _validate_int(spec, "likes", "min_delay_seconds", default=2, minimum=1)
-    max_delay = _validate_int(spec, "likes", "max_delay_seconds", default=5, minimum=min_delay + 1)
-    return LikesAdapter(
-        partial(
-            open_likes_pages,
-            profile,
-            port=port,
-            client_path=client,
-            min_delay=min_delay,
-            max_delay=max_delay,
-        ),
-        max_pages=_validate_int(spec, "likes", "max_pages", default=3, minimum=1),
-        max_items=_validate_int(spec, "likes", "max_items", default=60, minimum=1),
-    )
 
 
 def _validate_github_stars_spec(spec: dict) -> None:

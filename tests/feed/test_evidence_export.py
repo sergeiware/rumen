@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from rumen import evidence_export
 from rumen.adapters.bookmarks import BOOKMARKS_SOURCE
-from rumen.adapters.likes import LIKES_SOURCE
+from rumen.adapters.x_sources import LIKES_SOURCE
 from rumen.cli import main
 from rumen.db.migrate import upgrade_to_head
 from rumen.models import FeedItem
