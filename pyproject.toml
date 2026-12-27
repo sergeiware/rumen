@@ -52,7 +52,7 @@ web = [
 sources-api = [
     "rumen[web]",
     "httpx>=0.29.0",
-    "mcp>=2.3.0",
+    "mcp>=2.4.1",
     "PyJWT[crypto]>=2.10.1",
 ]
 youtube-transcripts = [
